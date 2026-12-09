@@ -32,12 +32,12 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
+use std::os::fd::AsFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::process_wrapper::{Launch, Spawned};
@@ -166,57 +166,105 @@ fn classify(raw: i64, stdout: Vec<u8>, stderr: Vec<u8>) -> Outcome {
     }
 }
 
-struct Capture {
-    data: Arc<Mutex<(Vec<u8>, Option<String>)>>,
-    thread: JoinHandle<()>,
+/// Non-blocking pipe capture drained on the caller's thread via `poll(2)`,
+/// avoiding 2 OS drain threads and 2 mutexes per `repository_ctx.execute()`
+/// call (cold builds invoke thousands of short `execute()` commands).
+struct PipeCapture<R> {
+    reader: Option<R>,
+    data: Vec<u8>,
+    error: Option<String>,
 }
 
-impl Capture {
-    fn start(mut pipe: impl Read + Send + 'static) -> Result<Self, String> {
-        let data = Arc::new(Mutex::new((Vec::new(), None)));
-        let shared = data.clone();
-        let thread = thread::Builder::new()
-            .name("repository-execute-drain".into())
-            .spawn(move || {
-                let mut buffer = [0u8; 8192];
-                loop {
-                    match pipe.read(&mut buffer) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            let mut data = shared.lock().unwrap_or_else(|e| e.into_inner());
-                            data.0.extend_from_slice(&buffer[..n]);
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(e) => {
-                            shared.lock().unwrap_or_else(|e| e.into_inner()).1 =
-                                Some(e.to_string());
-                            break;
-                        }
-                    }
-                }
-            })
-            .map_err(|e| format!("cannot spawn execute() pipe reader: {e}"))?;
-        Ok(Self { data, thread })
+impl<R: Read + AsFd> PipeCapture<R> {
+    fn new(reader: R) -> Result<Self, String> {
+        let flags = rustix::fs::fcntl_getfl(&reader)
+            .map_err(|e| format!("cannot inspect execute() pipe flags: {e}"))?;
+        rustix::fs::fcntl_setfl(&reader, flags | rustix::fs::OFlags::NONBLOCK)
+            .map_err(|e| format!("cannot set execute() pipe non-blocking: {e}"))?;
+        Ok(Self {
+            reader: Some(reader),
+            data: Vec::new(),
+            error: None,
+        })
     }
 
-    fn finish(self, deadline: Instant, stream: &str, errors: &mut Vec<String>) -> Vec<u8> {
-        let mut polls = 0;
-        while !self.thread.is_finished() && Instant::now() < deadline {
-            thread::sleep(backoff(&mut polls));
+    /// Read all currently available bytes without blocking. Returns `true`
+    /// when the pipe reached EOF or failed during this call.
+    fn drain_ready(&mut self, buffer: &mut [u8]) -> bool {
+        let Some(reader) = self.reader.as_mut() else {
+            return false;
+        };
+        loop {
+            match reader.read(buffer) {
+                Ok(0) => {
+                    self.reader = None;
+                    return true;
+                }
+                Ok(n) => self.data.extend_from_slice(&buffer[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return false,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    self.error = Some(e.to_string());
+                    self.reader = None;
+                    return true;
+                }
+            }
         }
-        if !self.thread.is_finished() {
+    }
+
+    fn finish(self, stream: &str, errors: &mut Vec<String>) -> Vec<u8> {
+        if self.reader.is_some() {
             errors.push(format!(
                 "execute() {stream} pipe stayed open after process-group cleanup (a descendant escaped the group); reader detached"
             ));
-        } else if self.thread.join().is_err() {
-            errors.push(format!("execute() {stream} reader panicked"));
         }
-        let mut data = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(error) = data.1.take() {
+        if let Some(error) = self.error {
             errors.push(format!("cannot read execute() {stream}: {error}"));
         }
-        std::mem::take(&mut data.0)
+        self.data
     }
+}
+
+/// Poll open `stdout`/`stderr` pipes for up to `timeout` and drain any ready
+/// bytes. Returns `true` if either pipe hit EOF/error.
+fn poll_and_drain<O: Read + AsFd, E: Read + AsFd>(
+    out: &mut PipeCapture<O>,
+    err: &mut PipeCapture<E>,
+    timeout: Duration,
+    buffer: &mut [u8],
+) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut fds = Vec::with_capacity(2);
+    let out_slot = out.reader.as_ref().map(|r| {
+        let idx = fds.len();
+        fds.push(PollFd::new(r, PollFlags::IN));
+        idx
+    });
+    let err_slot = err.reader.as_ref().map(|r| {
+        let idx = fds.len();
+        fds.push(PollFd::new(r, PollFlags::IN));
+        idx
+    });
+    if fds.is_empty() {
+        return false;
+    }
+    let ts = Timespec {
+        tv_sec: timeout.as_secs() as i64,
+        tv_nsec: i64::from(timeout.subsec_nanos()),
+    };
+    let _ = poll(&mut fds, Some(&ts));
+    let ready = PollFlags::IN | PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
+    let out_ready = out_slot.is_some_and(|i| fds[i].revents().intersects(ready));
+    let err_ready = err_slot.is_some_and(|i| fds[i].revents().intersects(ready));
+    drop(fds);
+    let mut closed = false;
+    if out_ready {
+        closed |= out.drain_ready(buffer);
+    }
+    if err_ready {
+        closed |= err.drain_ready(buffer);
+    }
+    closed
 }
 
 /// glibc __execvpe's search (posix/execvpe.c) over `candidates` for the
@@ -332,9 +380,9 @@ pub(crate) fn run(request: &Request<'_>) -> Result<Outcome, String> {
     };
     let stdout = child.take_stdout().ok_or("execute() stdout pipe missing");
     let stderr = child.take_stderr().ok_or("execute() stderr pipe missing");
-    let captures = match (stdout, stderr) {
+    let mut captures = match (stdout, stderr) {
         (Ok(stdout), Ok(stderr)) => {
-            Capture::start(stdout).and_then(|out| Capture::start(stderr).map(|err| (out, err)))
+            PipeCapture::new(stdout).and_then(|out| PipeCapture::new(stderr).map(|err| (out, err)))
         }
         _ => Err("execute() pipes missing".to_owned()),
     };
@@ -342,10 +390,10 @@ pub(crate) fn run(request: &Request<'_>) -> Result<Outcome, String> {
     let mut timed_out = false;
     let mut status = None;
     let mut polls = 0;
-    if let Err(error) = &captures {
-        errors.push(error.clone());
-    } else {
-        loop {
+    let mut buffer = [0u8; 8192];
+    match &mut captures {
+        Err(error) => errors.push(error.clone()),
+        Ok((out, err)) => loop {
             if Instant::now() >= deadline {
                 timed_out = true;
                 break;
@@ -360,15 +408,23 @@ pub(crate) fn run(request: &Request<'_>) -> Result<Outcome, String> {
                     status = Some(exit);
                     break;
                 }
-                Ok(None) => thread::sleep(
-                    backoff(&mut polls).min(deadline.saturating_duration_since(Instant::now())),
-                ),
+                Ok(None) => {
+                    let wait =
+                        backoff(&mut polls).min(deadline.saturating_duration_since(Instant::now()));
+                    if out.reader.is_some() || err.reader.is_some() {
+                        if poll_and_drain(out, err, wait, &mut buffer) {
+                            polls = 0;
+                        }
+                    } else {
+                        thread::sleep(wait);
+                    }
+                }
                 Err(error) => {
                     errors.push(format!("cannot wait for execute() process: {error}"));
                     break;
                 }
             }
-        }
+        },
     }
     // At the deadline (or after a wait error) the command and its group are
     // killed; what it leaves is killed once it is gone, also after a normal
@@ -384,11 +440,20 @@ pub(crate) fn run(request: &Request<'_>) -> Result<Outcome, String> {
         Err(error) => errors.push(format!("cannot reap execute() process: {error}")),
     }
     let (stdout, stderr) = match captures {
-        Ok((out, err)) => {
+        Ok((mut out, mut err)) => {
+            out.drain_ready(&mut buffer);
+            err.drain_ready(&mut buffer);
             let drain = Instant::now() + DRAIN_TIMEOUT;
+            while out.reader.is_some() || err.reader.is_some() {
+                let remaining = drain.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                poll_and_drain(&mut out, &mut err, remaining, &mut buffer);
+            }
             (
-                out.finish(drain, "stdout", &mut errors),
-                err.finish(drain, "stderr", &mut errors),
+                out.finish("stdout", &mut errors),
+                err.finish("stderr", &mut errors),
             )
         }
         Err(_) => (Vec::new(), Vec::new()),

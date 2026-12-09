@@ -6153,7 +6153,7 @@ impl Engine {
         errors.extend(spec.produced_file_type_error(
             name,
             rule_class,
-            &shown,
+            || shown.as_str(),
             std::iter::once(file_name),
         ));
         Ok(errors)

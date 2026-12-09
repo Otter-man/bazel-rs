@@ -2460,12 +2460,13 @@ fn repo_file_value(
         process_args,
         args: RefCell::new(PackageArgs::default()),
     };
-    let globals = GlobalsBuilder::standard().with(repo_file_globals).build();
+    static REPO_FILE_GLOBALS: std::sync::LazyLock<Globals> =
+        std::sync::LazyLock::new(|| GlobalsBuilder::standard().with(repo_file_globals).build());
     Module::with_temp_heap(|module| {
         let mut evaluator = Evaluator::new(&module);
         evaluator.extra = Some(&context);
         evaluator
-            .eval_module(ast, &globals)
+            .eval_module(ast, &REPO_FILE_GLOBALS)
             .map(|_| ())
             .map_err(|e| format!("error evaluating REPO.bazel file for {display}: {e:#}"))
     })?;
@@ -2475,13 +2476,24 @@ fn repo_file_value(
     })
 }
 
-/// Package defaults from a repository's REPO.bazel `repo()` call
-/// (RepoPackageArgsFunction over RepoFileValue).
-pub(crate) fn repo_args(
+/// Uncached evaluation of a repository's REPO.bazel `repo()` call (called by
+/// [`RepositorySet::repo_args`] on a cache miss).
+pub(crate) fn eval_repo_args(
     repositories: &Arc<RepositorySet>,
     repository: &str,
 ) -> Result<PackageArgs, String> {
     repo_file_value(repositories, repository, true).map(|value| value.args)
+}
+
+/// Package defaults from a repository's REPO.bazel `repo()` call
+/// (RepoPackageArgsFunction over RepoFileValue), memoized per `RepositorySet`.
+pub(crate) fn repo_args(
+    repositories: &Arc<RepositorySet>,
+    repository: &str,
+) -> Result<PackageArgs, String> {
+    repositories
+        .repo_args(repository)
+        .map(|args| (*args).clone())
 }
 
 /// `RepoFileValue.ignoredDirectories()` for IgnoredSubdirectoriesFunction:

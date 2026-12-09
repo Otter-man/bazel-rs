@@ -831,19 +831,46 @@ pub(crate) fn sequence_ref<'v>(value: Value<'v>) -> Option<&'v [Value<'v>]> {
         .or_else(|| TupleRef::from_value(value).map(TupleRef::content))
 }
 
+/// Borrowed slice for lists/tuples, owned Vec only for dict keys / sets.
+enum IterableItems<'v> {
+    Borrowed(&'v [Value<'v>]),
+    Owned(Vec<Value<'v>>),
+}
+
+impl<'v> std::ops::Deref for IterableItems<'v> {
+    type Target = [Value<'v>];
+
+    fn deref(&self) -> &[Value<'v>] {
+        match self {
+            Self::Borrowed(slice) => slice,
+            Self::Owned(vec) => vec,
+        }
+    }
+}
+
+impl<'a, 'v> IntoIterator for &'a IterableItems<'v> {
+    type Item = &'a Value<'v>;
+    type IntoIter = std::slice::Iter<'a, Value<'v>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 /// The elements Type.ListType.convert iterates (packages/Type.java:730-765):
 /// any Java Iterable (a list or tuple, a dict's keys, a set's elements),
 /// not only a sequence (bazel_env.bzl passes a dict to `attr.label_list`,
 /// OSS corpus B75).
-fn iterable_items<'v>(value: Value<'v>) -> Option<Vec<Value<'v>>> {
+fn iterable_items<'v>(value: Value<'v>) -> Option<IterableItems<'v>> {
     if let Some(items) = sequence_ref(value) {
-        return Some(items.to_vec());
+        return Some(IterableItems::Borrowed(items));
     }
     if let Some(dict) = DictRef::from_value(value) {
-        return Some(dict.keys().collect());
+        return Some(IterableItems::Owned(dict.keys().collect()));
     }
     use starlark::values::UnpackValue;
-    starlark::values::set::SetRef::unpack_value_opt(value).map(|set| set.iter().collect())
+    starlark::values::set::SetRef::unpack_value_opt(value)
+        .map(|set| IterableItems::Owned(set.iter().collect()))
 }
 
 fn string_list(value: Value<'_>) -> anyhow::Result<Vec<String>> {
@@ -943,12 +970,18 @@ fn value_label_duplicates(
     what: &str,
 ) -> Option<String> {
     let dict = DictRef::from_value(value)?;
-    let mut originals: Vec<(String, Vec<String>)> = Vec::new();
+    let mut originals: Vec<(String, Vec<String>)> = Vec::with_capacity(dict.len());
+    let mut positions: crate::fast_hash::FxHashMap<String, usize> =
+        std::collections::HashMap::with_capacity_and_hasher(dict.len(), Default::default());
     for (key, _) in dict.iter() {
         let label = label_value(key, resolver).ok()?;
-        match originals.iter_mut().find(|(seen, _)| *seen == label) {
-            Some((_, keys)) => keys.push(key.to_repr()),
-            None => originals.push((label, vec![key.to_repr()])),
+        match positions.get(&label).copied() {
+            Some(index) => originals[index].1.push(key.to_repr()),
+            None => {
+                let index = originals.len();
+                positions.insert(label.clone(), index);
+                originals.push((label, vec![key.to_repr()]));
+            }
         }
     }
     let duplicates = originals
@@ -1716,16 +1749,58 @@ mod values {
                 &mut budget.borrow_mut(),
             )
             .map_err(starlark::Error::new_other)?;
-            let resolve_in = |text: &str, repository: &str, package: &str| {
+            let resolve_in = |text: &str, repository: &str, pkg: &str| {
+                if let Some((_, bound)) = crate::label::plain_relative_label(text, repository, pkg)
+                {
+                    budget
+                        .borrow_mut()
+                        .bytes(bound)
+                        .map_err(anyhow::Error::msg)?;
+                    return Ok(crate::label::Label {
+                        repository: repository.into(),
+                        package: pkg.into(),
+                        name: text.into(),
+                    });
+                }
+                if repository == package.repository && pkg == package.package {
+                    let converted = crate::label::converted_label(&package, text, || {
+                        let bound = match repositories.resolution_size_bound(text, repository, pkg)
+                        {
+                            Ok(bound) => bound,
+                            Err(error) => return crate::label::ConvertedLabel::Unbounded(error),
+                        };
+                        crate::label::ConvertedLabel::Bound(
+                            bound,
+                            repositories
+                                .parse(text, repository, pkg)
+                                .map(|label| label.to_string()),
+                        )
+                    });
+                    return match converted {
+                        crate::label::ConvertedLabel::Invalid(error)
+                        | crate::label::ConvertedLabel::Unbounded(error) => {
+                            Err(anyhow::Error::msg(error))
+                        }
+                        crate::label::ConvertedLabel::Bound(bytes, resolved) => {
+                            budget
+                                .borrow_mut()
+                                .bytes(bytes)
+                                .map_err(anyhow::Error::msg)?;
+                            let canonical = resolved.map_err(anyhow::Error::msg)?;
+                            crate::label::Label::parse_canonical_memo(&canonical)
+                                .map_err(anyhow::Error::msg)
+                        }
+                    };
+                }
                 let bytes = repositories
-                    .resolution_size_bound(text, repository, package)
+                    .resolution_size_bound(text, repository, pkg)
                     .map_err(anyhow::Error::msg)?;
                 budget
                     .borrow_mut()
                     .bytes(bytes)
                     .map_err(anyhow::Error::msg)?;
                 repositories
-                    .parse(text, repository, package)
+                    .parse(text, repository, pkg)
                     .map_err(anyhow::Error::msg)
             };
             // Bazel converts an apparent repository the package's repository
@@ -2498,11 +2573,11 @@ impl AttrSpec {
     /// attribute name. There are no tree artifacts natively.
     /// SKIP_ANALYSIS_TIME_FILETYPE_CHECK skips the whole check
     /// (validateDirectPrerequisiteFileTypes :1946-1949).
-    pub(crate) fn produced_file_type_error<'f>(
+    pub(crate) fn produced_file_type_error<'f, 'l>(
         &self,
         name: &str,
         rule_class: &str,
-        label: &str,
+        label: impl FnOnce() -> &'l str,
         mut file_names: impl Iterator<Item = &'f str>,
     ) -> Option<String> {
         if self
@@ -2522,6 +2597,7 @@ impl AttrSpec {
         if !checked || file_names.any(|file| allowed.matches(file)) {
             return None;
         }
+        let label = label();
         Some(format!(
             "'{label}' does not produce any {rule_class} {} files (expected {allowed})",
             native_attribute_name(name, self.declaration.late_bound)

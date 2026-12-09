@@ -129,27 +129,41 @@ pub type MappingLookup<'a, 'm> = &'a dyn Fn(&str) -> Result<&'m BTreeMap<String,
 
 /// The repository name a runfiles artifact's owner belongs to (`""` is the
 /// main repository; Artifact.getOwner().getRepository().getName()).
-fn owner_repository(owner: &str) -> Option<String> {
-    // Memoized per process (a pure function of the text): the planning
-    // tail's runfiles of thousands of test targets name the same owners
-    // (~/code: label parsing ~6% of its workers' time).
-    type Owners = std::sync::Mutex<crate::fast_hash::FxHashMap<Box<str>, Option<String>>>;
-    static OWNERS: std::sync::LazyLock<Box<[Owners]>> =
-        std::sync::LazyLock::new(|| (0..32).map(|_| Owners::default()).collect());
-    use std::hash::BuildHasher;
-    let hash = crate::fast_hash::FxBuildHasher::default().hash_one(owner);
-    let shard = &OWNERS[crate::fast_hash::shard_of(hash, OWNERS.len())];
-    if let Some(known) = shard.lock().unwrap_or_else(|e| e.into_inner()).get(owner) {
-        return known.clone();
+/// Fast-paths well-formed canonical labels (`//...` or `@@repo//...`) with
+/// zero allocations or locks, falling back to `Label::parse_canonical` only
+/// for unusual spellings.
+fn owner_repository(owner: &str) -> Option<&str> {
+    if let Some(rest) = owner.strip_prefix("//") {
+        if let Some((pkg, target)) = rest.split_once(':')
+            && !target.is_empty()
+            && !pkg.contains("//")
+            && !owner.contains('\0')
+        {
+            return Some("");
+        }
+    } else if let Some(rest) = owner.strip_prefix("@@")
+        && let Some((repo, tail)) = rest.split_once("//")
+        && let Some((pkg, target)) = tail.split_once(':')
+        && !target.is_empty()
+        && !pkg.contains("//")
+        && repo
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'~'))
+        && !owner.contains('\0')
+    {
+        return Some(repo);
     }
-    let repository = Label::parse_canonical(owner)
-        .ok()
-        .map(|label| label.repository.to_string());
-    shard
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(owner.into(), repository.clone());
-    repository
+    let parsed = Label::parse_canonical(owner).ok()?;
+    let repo_len = parsed.repository.len();
+    if repo_len == 0 {
+        Some("")
+    } else if let Some(rest) = owner.strip_prefix("@@")
+        && rest.starts_with(parsed.repository.as_str())
+    {
+        Some(&rest[..repo_len])
+    } else {
+        None
+    }
 }
 
 /// The segment-0 name a canonical repository has in runfiles paths.
@@ -187,12 +201,13 @@ pub fn repo_mapping_manifest<'m>(
     mapping: MappingLookup<'_, 'm>,
     compact: bool,
 ) -> Result<Vec<u8>, String> {
-    let mut in_runfiles: BTreeSet<String> = BTreeSet::new();
+    let mut in_runfiles: crate::fast_hash::FxHashSet<&str> = Default::default();
     if !runfiles.symlink_entries(false).is_empty() {
-        in_runfiles.insert(String::new());
+        in_runfiles.insert("");
     }
-    for (path, _) in runfiles.symlink_entries(true) {
-        let first = path.split('/').next().unwrap_or_default().to_owned();
+    let root_symlinks = runfiles.symlink_entries(true);
+    for (path, _) in &root_symlinks {
+        let first = path.split('/').next().unwrap_or_default();
         in_runfiles.insert(first);
     }
     // Each owner is parsed once (a runfiles set has few owners per file).

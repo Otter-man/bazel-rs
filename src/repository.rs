@@ -511,7 +511,10 @@ struct RepositoryState {
     /// IgnoredSubdirectoriesValue per repository, computed once per set,
     /// with what its computation observed for the analysis snapshot
     /// (W6R: replayed at every hit, crate::observed_fs::replay).
-    ignored: std::sync::Mutex<BTreeMap<String, IgnoredEntry>>,
+    ignored: std::sync::RwLock<crate::fast_hash::FxHashMap<String, IgnoredEntry>>,
+    /// Evaluated REPO.bazel `repo()` defaults per repository, computed once
+    /// per set and replayed into `observed_fs` on every hit.
+    repo_args: std::sync::RwLock<crate::fast_hash::FxHashMap<String, RepoArgsEntry>>,
     /// Canonical forms of materialized roots and blocked prefixes for the
     /// link policy, memoized per invocation (published roots never move).
     /// Keyed by the path's bytes (a path spelled two ways is canonicalized
@@ -644,6 +647,8 @@ type IgnoredResult = Result<Arc<crate::ignored::IgnoredSubdirectories>, String>;
 /// An ignored-subdirectories memo entry: the value and what computing it
 /// observed (W6R).
 type IgnoredEntry = (IgnoredResult, Option<Arc<crate::observed_fs::Captured>>);
+type RepoArgsResult = Result<Arc<crate::package::PackageArgs>, String>;
+type RepoArgsEntry = (RepoArgsResult, Option<Arc<crate::observed_fs::Captured>>);
 
 /// What a local repository rule's execution callback observed, for its
 /// replay record (crate::snapshot::replay::ReplayRecord).
@@ -1657,7 +1662,8 @@ impl RepositorySet {
                 direct: OnceLock::new(),
                 environment,
                 host,
-                ignored: std::sync::Mutex::default(),
+                ignored: std::sync::RwLock::default(),
+                repo_args: std::sync::RwLock::default(),
                 link_canonical: std::sync::Mutex::default(),
                 shared_mappings: std::sync::Mutex::default(),
                 link_others: std::sync::Mutex::default(),
@@ -2072,7 +2078,7 @@ impl RepositorySet {
         let cached = self
             .state
             .ignored
-            .lock()
+            .read()
             .map_err(|_| "ignored-subdirectories cache poisoned".to_owned())?
             .get(repository)
             .cloned();
@@ -2105,8 +2111,50 @@ impl RepositorySet {
         }
         self.state
             .ignored
-            .lock()
+            .write()
             .map_err(|_| "ignored-subdirectories cache poisoned".to_owned())?
+            .entry(repository.to_owned())
+            .or_insert((computed, observations))
+            .0
+            .clone()
+    }
+
+    /// Evaluated `REPO.bazel` `repo()` defaults for `repository`, memoized per
+    /// invocation with its `observed_fs` observations replayed on every hit
+    /// (same sentinel/speculation/eviction discipline as
+    /// [`Self::ignored_subdirectories`]).
+    pub(crate) fn repo_args(&self, repository: &str) -> RepoArgsResult {
+        let cached = self
+            .state
+            .repo_args
+            .read()
+            .map_err(|_| "repo-args cache poisoned".to_owned())?
+            .get(repository)
+            .cloned();
+        if let Some((result, observations)) = cached {
+            self.note_obtained(repository);
+            crate::observed_fs::replay_some(observations.as_ref());
+            return result;
+        }
+        let sentinels = crate::repository_demand::sentinels_raised();
+        let order_dependent = crate::repository_demand::take_order_dependent();
+        let (computed, observations) = crate::observed_fs::capture(|| {
+            crate::package::eval_repo_args(&Arc::new(self.clone()), repository).map(Arc::new)
+        });
+        let raised = crate::repository_demand::sentinels_raised() != sentinels;
+        let order = crate::repository_demand::take_order_dependent();
+        crate::repository_demand::restore_order_dependent(order_dependent || order);
+        if crate::extension_speculation::active()
+            || (crate::repository_speculation::active() && eval_adopting())
+            || raised
+            || order
+        {
+            return computed;
+        }
+        self.state
+            .repo_args
+            .write()
+            .map_err(|_| "repo-args cache poisoned".to_owned())?
             .entry(repository.to_owned())
             .or_insert((computed, observations))
             .0
@@ -4461,7 +4509,15 @@ impl RepositorySet {
             .map(|repository| repository.canonical_name.clone())
             .collect();
         self.state.build_bzl.evict_repositories(&repositories);
-        lock_ignoring_poison(&self.state.ignored)
+        self.state
+            .ignored
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|repository, _| !repositories.contains(repository));
+        self.state
+            .repo_args
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
             .retain(|repository, _| !repositories.contains(repository));
     }
 

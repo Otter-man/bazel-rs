@@ -672,29 +672,33 @@ pub(crate) fn evaluate_source_with_includes(
         source_profile_error.or_else(|| includes.source_profile_error.clone());
     // `print` is [`module_print`]: the standard one (Bazel's debugPrint
     // texts) behind ModuleFileFunction's per-module print handler.
-    let mut globals = GlobalsBuilder::extended_by(&[LibraryExtension::SetType]).with(module_print);
-    for name in [
-        "module",
-        "bazel_dep",
-        "local_path_override",
-        "single_version_override",
-        "multiple_version_override",
-        "git_override",
-        "archive_override",
-        "use_extension",
-        "use_repo",
-        "register_toolchains",
-        "register_execution_platforms",
-        "include",
-        "use_repo_rule",
-        "Label",
-        "inject_repo",
-        "override_repo",
-        "flag_alias",
-    ] {
-        globals.set(name, Builtin(name));
-    }
-    let globals = globals.build();
+    static MODULE_GLOBALS: std::sync::LazyLock<Globals> = std::sync::LazyLock::new(|| {
+        let mut globals =
+            GlobalsBuilder::extended_by(&[LibraryExtension::SetType]).with(module_print);
+        for name in [
+            "module",
+            "bazel_dep",
+            "local_path_override",
+            "single_version_override",
+            "multiple_version_override",
+            "git_override",
+            "archive_override",
+            "use_extension",
+            "use_repo",
+            "register_toolchains",
+            "register_execution_platforms",
+            "include",
+            "use_repo_rule",
+            "Label",
+            "inject_repo",
+            "override_repo",
+            "flag_alias",
+        ] {
+            globals.set(name, Builtin(name));
+        }
+        globals.build()
+    });
+    let globals = MODULE_GLOBALS.clone();
     let collector = Collector {
         evaluation_context,
         globals: Some(globals.clone()),

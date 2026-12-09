@@ -238,9 +238,9 @@ pub(crate) fn build_pool(threads: usize, stack: usize) -> rayon_core::ThreadPool
         .num_threads(threads)
         .stack_size(stack)
         .thread_name(|index| format!("eval-{index}"))
-        .start_handler(move |_| {
+        .start_handler(move |index| {
             if let Some(arena) = arena {
-                crate::alloc_arena::bind(arena);
+                crate::alloc_arena::bind(crate::alloc_arena::worker_arena(arena, index));
             }
         })
         .build()

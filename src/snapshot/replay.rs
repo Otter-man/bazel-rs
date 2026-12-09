@@ -618,10 +618,10 @@ pub fn replay_until(
                     cpu: None,
                     error: None,
                 };
+                let mut extra_cpu = Some(Duration::ZERO);
                 let replayed: Vec<Replayed> = match &loaded {
-                    Ok((rule, functions)) => members
-                        .iter()
-                        .map(|record| {
+                    Ok((rule, functions)) => {
+                        let run_member = |record: &ReplayRecord| -> Replayed {
                             if cancel.load(Ordering::Relaxed) {
                                 return cancelled(record);
                             }
@@ -641,8 +641,47 @@ pub fn replay_until(
                                 };
                             }
                             replay_one(repositories, source_cache, record, rule, functions)
-                        })
-                        .collect(),
+                        };
+                        let workers = std::thread::available_parallelism()
+                            .map_or(1, usize::from)
+                            .min(8)
+                            .min(members.len());
+                        if workers <= 1 {
+                            members.iter().map(|record| run_member(record)).collect()
+                        } else {
+                            let next = std::sync::atomic::AtomicUsize::new(0);
+                            let out = Mutex::new(Vec::with_capacity(members.len()));
+                            let sub_cpu = Mutex::new(Some(Duration::ZERO));
+                            std::thread::scope(|inner| {
+                                for _ in 0..workers {
+                                    let (next, out, sub_cpu) = (&next, &out, &sub_cpu);
+                                    inner.spawn(move || {
+                                        let before = thread_cpu();
+                                        loop {
+                                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                                            let Some(record) = members.get(idx) else {
+                                                break;
+                                            };
+                                            let item = run_member(record);
+                                            lock(out).push(item);
+                                        }
+                                        if let Some(delta) = thread_cpu()
+                                            .zip(before)
+                                            .map(|(after, b)| after.saturating_sub(b))
+                                        {
+                                            let mut acc = lock(sub_cpu);
+                                            *acc = acc.map(|total| total + delta);
+                                        } else {
+                                            *lock(sub_cpu) = None;
+                                        }
+                                    });
+                                }
+                            });
+                            extra_cpu =
+                                sub_cpu.into_inner().unwrap_or_else(PoisonError::into_inner);
+                            out.into_inner().unwrap_or_else(PoisonError::into_inner)
+                        }
+                    }
                     Err(error) => {
                         definition.error = Some(error.clone());
                         members
@@ -663,7 +702,9 @@ pub fn replay_until(
                 drop(loaded);
                 definition.cpu = thread_cpu()
                     .zip(cpu_before)
-                    .map(|(after, before)| after.saturating_sub(before));
+                    .map(|(after, before)| after.saturating_sub(before))
+                    .zip(extra_cpu)
+                    .map(|(own, sub)| own + sub);
                 lock(results).push((definition, replayed));
             });
         }

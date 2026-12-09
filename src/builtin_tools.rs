@@ -399,7 +399,16 @@ pub fn materialize(cache: &Path) -> Result<PathBuf, String> {
     sidecar
         .persist(&manifest_path)
         .map_err(|error| format!("publish embedded bazel_tools manifest: {error}"))?;
-    if crate::observed_fs::reprobes_executions() && warm() {
+    // Still under the exclusive lock right after `stage_tree` verified the
+    // extracted tree and the manifest was persisted: record REPO + INTEGRITY
+    // directly without re-hashing every file in `@bazel_tools`.
+    if crate::observed_fs::reprobes_executions() {
+        crate::observed_fs::repository_tree(
+            "builtin",
+            "bazel_tools",
+            &destination,
+            Some(&manifest_path),
+        );
         materialized.settle();
     }
     Ok(destination)
@@ -463,7 +472,7 @@ fn verify_tree(root: &Path, manifest: &Manifest, memo: bool) -> Result<(), Strin
         }
     }
     let mut pending = vec![root.to_path_buf()];
-    let mut file_count = 0;
+    let mut to_hash: Vec<(PathBuf, fs::Metadata, &Entry)> = Vec::with_capacity(files.len());
     let mut directory_count = 0;
     while let Some(directory) = pending.pop() {
         let metadata = fs::symlink_metadata(&directory).map_err(|error| error.to_string())?;
@@ -495,43 +504,57 @@ fn verify_tree(root: &Path, manifest: &Manifest, memo: bool) -> Result<(), Strin
             {
                 return Err(format!("invalid embedded bazel_tools cache file: {name}"));
             }
-            let mismatch = || format!("embedded bazel_tools cache integrity mismatch: {name}");
-            if memo {
-                // At most one byte beyond the expected size, as below.
-                let sha256 = crate::digest_memo::file_sha256(
-                    &path,
-                    &metadata,
-                    crate::digest_memo::Use::Builtin,
-                    |file| {
-                        let (sha256, copied) = crate::digest_memo::sha256_reader(
-                            &mut file.take(expected.size + 1),
-                            expected.size,
-                        )?;
-                        if copied == expected.size {
-                            Ok(sha256)
-                        } else {
-                            Err(std::io::Error::other("size changed while reading"))
-                        }
-                    },
-                )
-                .map_err(|_| mismatch())?;
-                if crate::digest_memo::hex(&sha256) != expected.sha256 {
-                    return Err(mismatch());
-                }
-            } else {
-                let mut digest = Sha256::new();
-                let file = File::open(&path).map_err(|error| error.to_string())?;
-                let copied = std::io::copy(&mut file.take(expected.size + 1), &mut digest)
-                    .map_err(|error| error.to_string())?;
-                if copied != expected.size || hex(&digest.finalize()) != expected.sha256 {
-                    return Err(mismatch());
-                }
-            }
-            file_count += 1;
+            to_hash.push((path, metadata, *expected));
         }
     }
-    if file_count != files.len() || directory_count != directories.len() {
+    if to_hash.len() != files.len() || directory_count != directories.len() {
         return Err("embedded bazel_tools cache has missing entries".into());
+    }
+    let checks = crate::repository_store::parallel_map(&to_hash, |(path, metadata, expected)| {
+        let mismatch = || {
+            format!(
+                "embedded bazel_tools cache integrity mismatch: {}",
+                expected.path
+            )
+        };
+        if memo {
+            // At most one byte beyond the expected size, as below.
+            let sha256 = crate::digest_memo::file_sha256(
+                path,
+                metadata,
+                crate::digest_memo::Use::Builtin,
+                |file| {
+                    let (sha256, copied) = crate::digest_memo::sha256_reader(
+                        &mut file.take(expected.size + 1),
+                        expected.size,
+                    )?;
+                    if copied == expected.size {
+                        Ok(sha256)
+                    } else {
+                        Err(std::io::Error::other("size changed while reading"))
+                    }
+                },
+            )
+            .map_err(|_| mismatch())?;
+            if crate::digest_memo::hex(&sha256) != expected.sha256 {
+                return Err(mismatch());
+            }
+        } else {
+            let mut digest = Sha256::new();
+            let file = File::open(path).map_err(|error| error.to_string())?;
+            let copied = crate::repository_store::copy_buffered(
+                &mut file.take(expected.size + 1),
+                &mut digest,
+            )
+            .map_err(|error| error.to_string())?;
+            if copied != expected.size || hex(&digest.finalize()) != expected.sha256 {
+                return Err(mismatch());
+            }
+        }
+        Ok(())
+    });
+    for check in checks {
+        check?;
     }
     Ok(())
 }

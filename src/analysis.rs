@@ -661,7 +661,12 @@ pub(crate) fn prerequisite_errors(
     described: Option<&str>,
 ) -> Vec<String> {
     let mut errors = Vec::new();
-    let shown = canonical_text(&target.label);
+    let shown_cell: std::cell::OnceCell<String> = std::cell::OnceCell::new();
+    let shown = || {
+        shown_cell
+            .get_or_init(|| canonical_text(&target.label))
+            .as_str()
+    };
     if target.is_rule {
         let provided = |provider: &crate::providers::ProviderRequirement| {
             // Every rule target has an OutputGroupInfo (HIDDEN_TOP_LEVEL).
@@ -691,7 +696,7 @@ pub(crate) fn prerequisite_errors(
                 }
                 let described = described
                     .map(str::to_owned)
-                    .unwrap_or_else(|| format!("{rule_class} rule '{shown}'"));
+                    .unwrap_or_else(|| format!("{rule_class} rule '{}'", shown()));
                 // badPrerequisiteMessage (:1819-1830).
                 unfulfilled.push(format!(
                     "{described} is misplaced here (expected {})",
@@ -742,11 +747,11 @@ pub(crate) fn prerequisite_errors(
     // exactly one file (:1966-1974) and stops there; then one file to build
     // must have an allowed type (:1975-1993).
     if spec.allow_single_file && target.files.len() != 1 {
-        errors.push(format!("'{shown}' must produce a single file"));
+        errors.push(format!("'{}' must produce a single file", shown()));
     } else if let Some(error) = spec.produced_file_type_error(
         name,
         consumer.rule_class,
-        &shown,
+        shown,
         target
             .files
             .iter()
@@ -785,7 +790,8 @@ pub(crate) fn prerequisite_errors(
             .attribute_message(
                 &crate::custom_rule::native_attribute_name(name, spec.declaration.late_bound),
                 &format!(
-                    "package group '{shown}' is misplaced here (they are only allowed in the visibility attribute)"
+                    "package group '{}' is misplaced here (they are only allowed in the visibility attribute)",
+                    shown()
                 ),
             ),
         );
@@ -847,14 +853,29 @@ fn checked_dependency<'a>(
     // keeps the direct analysis entry points checked.
     // The alias chain is unknown here; a requested label naming another
     // target is described as a one-step alias.
-    let described = target.rule_class.as_ref().map(|class| {
-        let actual = format!("{class} rule '{}'", canonical_text(&target.label));
-        if label == target.label {
-            actual
-        } else {
-            format!("alias '{}' referring to {actual}", canonical_text(label))
-        }
-    });
+    // Format the alias/rule description only if allow_rules will actually reject
+    // this target's rule class (the only branch in prerequisite_errors that reads it).
+    let needs_described = target.is_rule
+        && spec
+            .declaration
+            .allow_rules
+            .as_ref()
+            .is_some_and(|allowed| {
+                let class = target.rule_class.as_deref().unwrap_or_default();
+                !allowed.iter().any(|a| a == class)
+            });
+    let described = if needs_described {
+        target.rule_class.as_ref().map(|class| {
+            let actual = format!("{class} rule '{}'", canonical_text(&target.label));
+            if label == target.label {
+                actual
+            } else {
+                format!("alias '{}' referring to {actual}", canonical_text(label))
+            }
+        })
+    } else {
+        None
+    };
     if let Some(error) = prerequisite_errors(name, spec, target, consumer, described.as_deref())
         .into_iter()
         .next()
@@ -1055,9 +1076,7 @@ fn make_ctx<'v>(
     );
     let executable = crate::runfiles::alloc_executable_struct(heap, executable);
     let (collect_data, collect_default) = collected_runfiles(invocation, dependencies)?;
-    let label = alloc_target(heap, &rule.label.to_string(), Vec::new())
-        .get_attr_error("label", heap)
-        .map_err(|error| anyhow!(error.to_string()))?;
+    let label = crate::starlark_types::alloc_label(heap, &rule.label.to_string())?;
     let actions = crate::analysis_runtime::alloc_actions_for(
         heap,
         context.scope.root(),
@@ -1311,11 +1330,19 @@ fn attribute_locations(
             Some(executable) if name != "srcs" => vec![executable.clone()],
             _ => target.files.clone(),
         };
-        let written = crate::label::Label::parse_canonical(label)
-            .map(|label| label.to_string())
-            .unwrap_or_else(|_| label.clone());
-        add(&written, files.clone());
-        add(&target.label, files);
+        if label == &target.label {
+            add(&target.label, files);
+        } else {
+            let written = crate::label::Label::parse_canonical_memo(label)
+                .map(|label| label.to_string())
+                .unwrap_or_else(|_| label.clone());
+            if written == target.label {
+                add(&target.label, files);
+            } else {
+                add(&written, files.clone());
+                add(&target.label, files);
+            }
+        }
     }
 }
 
@@ -1462,6 +1489,12 @@ fn collected_runfiles(
     let data = prerequisites("data")?;
     let mut non_data = prerequisites("srcs")?;
     non_data.extend(prerequisites("deps")?);
+    if data.is_empty() && non_data.is_empty() {
+        return Ok((
+            crate::runfiles::Runfiles::default(),
+            crate::runfiles::Runfiles::default(),
+        ));
+    }
     Ok((
         collect(&data, &non_data, Mapping::Data)?,
         collect(&data, &non_data, Mapping::Default)?,

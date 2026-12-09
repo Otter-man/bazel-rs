@@ -491,6 +491,9 @@ fn run<R: Read + Seek + Send>(
         archive: archive_name,
         symlinks: BTreeMap::new(),
         rename_files,
+        known_dirs: crate::fast_hash::FxHashSet::default(),
+        #[cfg(unix)]
+        last_dir: None,
     };
     match archive_type {
         "tar" => extract_tar(BufReader::with_capacity(BUFFER_SIZE, source), &mut state)?,
@@ -834,6 +837,13 @@ struct Extraction<'a> {
     /// is stripped (`renameFiles.getOrDefault(entryName, entryName)`,
     /// CompressedTarFunction.java:89-90, ZipDecompressor.java:90-91).
     rename_files: &'a [(Vec<u8>, Vec<u8>)],
+    /// Verified/created directories inside `destination` during this private
+    /// extraction; avoids re-`lstat`ing every ancestor for every file.
+    known_dirs: crate::fast_hash::FxHashSet<PathBuf>,
+    /// Last-used parent directory descriptor for `openat` (archives emit
+    /// siblings consecutively, so 1 cached fd avoids full-path resolution).
+    #[cfg(unix)]
+    last_dir: Option<(PathBuf, std::os::fd::OwnedFd)>,
 }
 
 /// Output location of an included entry: absolute staging path and its
@@ -918,7 +928,7 @@ impl Extraction<'_> {
     /// with the deprefixed target; a link to itself is dropped; an existing
     /// path is replaced. Bazel would link to a file outside the root for a
     /// relative target starting with `..`; native extraction refuses.
-    fn hard_link(&self, path: &Path, link: &[String], raw: &str) -> Result<(), String> {
+    fn hard_link(&mut self, path: &Path, link: &[String], raw: &str) -> Result<(), String> {
         let shown = link.join("/");
         let (_, parts) = self.deprefixed_target(raw);
         if parts.first() == Some(&"..") {
@@ -969,6 +979,7 @@ impl Extraction<'_> {
         }
         self.directory(path.parent().ok_or("archive hard link has no parent")?)?;
         replace_existing(path, &shown)?;
+        self.forget_dir(path);
         fs::hard_link(&target, path)
             .map_err(|e| format!("create archive hard link {shown:?} to {raw:?}: {e}"))
     }
@@ -982,7 +993,7 @@ impl Extraction<'_> {
     /// symlink`. Bazel's map is unordered: a link below another link is either
     /// written through the first link or fails on a nonempty directory. Native
     /// extraction rejects that layout explicitly before creating any link.
-    fn create_symlinks(&self, replace_existing_paths: bool) -> Result<(), String> {
+    fn create_symlinks(&mut self, replace_existing_paths: bool) -> Result<(), String> {
         for link in self.symlinks.keys() {
             for depth in 1..link.len() {
                 if self.symlinks.contains_key(&link[..depth]) {
@@ -994,7 +1005,10 @@ impl Extraction<'_> {
                 }
             }
         }
-        for (link, target) in &self.symlinks {
+        // Take the symlink map so `self.directory`/`self.forget_dir` can borrow
+        // `&mut self` without cloning the map.
+        let symlinks = std::mem::take(&mut self.symlinks);
+        for (link, target) in &symlinks {
             let shown = link.join("/");
             let mut path = self.destination.to_path_buf();
             for part in link {
@@ -1003,6 +1017,7 @@ impl Extraction<'_> {
             self.directory(path.parent().ok_or("archive symlink has no parent")?)?;
             if replace_existing_paths {
                 replace_existing(&path, &shown)?;
+                self.forget_dir(&path);
             } else {
                 match fs::symlink_metadata(&path) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -1018,16 +1033,42 @@ impl Extraction<'_> {
         Ok(())
     }
 
-    fn directory(&self, path: &Path) -> Result<(), String> {
-        check_directory(self.destination)?;
+    fn forget_dir(&mut self, path: &Path) {
+        if self.known_dirs.remove(path) {
+            #[cfg(unix)]
+            if self
+                .last_dir
+                .as_ref()
+                .is_some_and(|(cached, _)| cached == path)
+            {
+                self.last_dir = None;
+            }
+        }
+    }
+
+    fn directory(&mut self, path: &Path) -> Result<(), String> {
+        if self.known_dirs.contains(path) {
+            return Ok(());
+        }
+        if !self.known_dirs.contains(self.destination) {
+            check_directory(self.destination)?;
+            self.known_dirs.insert(self.destination.to_path_buf());
+        }
         let relative = path
             .strip_prefix(self.destination)
             .map_err(|_| "archive destination escaped staging")?;
         let mut current = self.destination.to_path_buf();
         for part in relative.components() {
             current.push(part);
+            if self.known_dirs.contains(&current) {
+                continue;
+            }
             match fs::symlink_metadata(&current) {
-                Ok(_) => check_directory(&current)?,
+                Ok(metadata) => {
+                    if !metadata.is_dir() {
+                        return Err(format!("archive path {current:?} is not a real directory"));
+                    }
+                }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     fs::create_dir(&current)
                         .map_err(|e| format!("create archive directory {current:?}: {e}"))?;
@@ -1035,29 +1076,55 @@ impl Extraction<'_> {
                 }
                 Err(e) => return Err(format!("inspect archive directory {current:?}: {e}")),
             }
+            self.known_dirs.insert(current.clone());
         }
         Ok(())
     }
 
-    /// A regular entry, then its time stamp: `setLastModifiedTime(millis)`
-    /// after the chmod (CompressedTarFunction.java:145-152,
-    /// ZipDecompressor.java:174-178); `None` keeps the extraction time.
-    fn file(
-        &self,
-        path: &Path,
-        mode: u32,
-        size: u64,
-        reader: impl Read,
-        modified: Option<i64>,
-    ) -> Result<(), String> {
-        self.directory(path.parent().ok_or("archive file has no parent")?)?;
-        // Bazel writes every regular entry with `filePath.getOutputStream()`
-        // (CompressedTarFunction.java:142-144, ZipDecompressor.java:168-170), a
-        // truncating FileOutputStream (DiskBackedFileSystem.java:90-104): a later
-        // entry for the same path wins, in place. Native extraction does the same
-        // for an existing regular file (which can only be an earlier entry or an
-        // in-root hard link, since no symlink exists before the final pass) and
-        // never opens anything that is not a regular file.
+    fn open_for_write(&mut self, path: &Path, executable: bool) -> Result<File, String> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{self as rfs, CWD, Mode, OFlags};
+            if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
+                let need_open = self
+                    .last_dir
+                    .as_ref()
+                    .is_none_or(|(cached, _)| cached != parent);
+                if need_open {
+                    let fd = rfs::openat(
+                        CWD,
+                        parent,
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .map_err(|e| format!("create archive file {path:?}: {}", io::Error::from(e)))?;
+                    self.last_dir = Some((parent.to_path_buf(), fd));
+                }
+                let (_, dir_fd) = self.last_dir.as_ref().expect("opened above");
+                let mode = Mode::from_raw_mode(if executable { 0o755 } else { 0o644 });
+                match rfs::openat(
+                    dir_fd,
+                    file_name,
+                    OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    mode,
+                ) {
+                    Ok(fd) => return Ok(File::from(fd)),
+                    Err(rustix::io::Errno::EXIST) => {}
+                    Err(err) => {
+                        return Err(format!(
+                            "create archive file {path:?}: {}",
+                            io::Error::from(err)
+                        ));
+                    }
+                }
+            }
+        }
+        // Existing path (duplicate archive entry or hard link) or non-Unix:
+        // inspect without following links and truncate only a regular file.
         let existing = match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.is_file() => true,
             Ok(metadata) if metadata.is_dir() => {
@@ -1073,21 +1140,41 @@ impl Extraction<'_> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(format!("inspect archive file {path:?}: {error}")),
         };
-        let executable = mode & 0o111 != 0;
-        let spawn_before = executable.then(crate::spawn_lock::spawn_snapshot).flatten();
-        let mut output = OpenOptions::new()
+        OpenOptions::new()
             .write(true)
             .create_new(!existing)
             .truncate(existing)
             .open(path)
-            .map_err(|e| format!("create archive file {path:?}: {e}"))?;
+            .map_err(|e| format!("create archive file {path:?}: {e}"))
+    }
+
+    /// A regular entry, then its time stamp: `setLastModifiedTime(millis)`
+    /// after the chmod (CompressedTarFunction.java:145-152,
+    /// ZipDecompressor.java:174-178); `None` keeps the extraction time.
+    fn file(
+        &mut self,
+        path: &Path,
+        mode: u32,
+        size: u64,
+        reader: impl Read,
+        modified: Option<i64>,
+    ) -> Result<(), String> {
+        self.directory(path.parent().ok_or("archive file has no parent")?)?;
+        // Bazel writes every regular entry with `filePath.getOutputStream()`
+        // (CompressedTarFunction.java:142-144, ZipDecompressor.java:168-170), a
+        // truncating FileOutputStream (DiskBackedFileSystem.java:90-104): a later
+        // entry for the same path wins, in place. Native extraction does the same
+        // for an existing regular file (which can only be an earlier entry or an
+        // in-root hard link, since no symlink exists before the final pass) and
+        // never opens anything that is not a regular file.
+        let executable = mode & 0o111 != 0;
+        let spawn_before = executable.then(crate::spawn_lock::spawn_snapshot).flatten();
+        let mut output = self.open_for_write(path, executable)?;
         // The extra byte detects streams larger than the declared size without
         // allowing an attacker-controlled stream to expand without a bound.
-        let copied = io::copy(
-            &mut crate::module_root_warm::Cancellable(reader.take(size + 1)),
-            &mut output,
-        )
-        .map_err(|e| format!("read archive file {path:?}: {e}"))?;
+        let mut limited = crate::module_root_warm::Cancellable(reader.take(size + 1));
+        let copied = crate::repository_store::copy_buffered(&mut limited, &mut output)
+            .map_err(|e| format!("read archive file {path:?}: {e}"))?;
         if copied != size {
             return Err(format!(
                 "archive file {path:?} has an incorrect expanded size"
@@ -2878,7 +2965,7 @@ mod tests {
         let destination = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         symlink(outside.path(), destination.path().join("link")).unwrap();
-        let state = Extraction {
+        let mut state = Extraction {
             destination: destination.path(),
             prefix: vec![],
             matched: true,
@@ -2886,6 +2973,9 @@ mod tests {
             archive: "archive",
             symlinks: BTreeMap::new(),
             rename_files: &[],
+            known_dirs: crate::fast_hash::FxHashSet::default(),
+            #[cfg(unix)]
+            last_dir: None,
         };
         assert!(
             state

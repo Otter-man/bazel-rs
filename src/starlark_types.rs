@@ -1582,6 +1582,29 @@ impl Depset {
     /// layout — paired capture tests/fixtures/depset_structs.)
     // A struct item's creation location (a FileSpan with a shared code map)
     // takes no part in its ordering.
+    /// Whether a memoized walk already exists on `self` or along its
+    /// first-child chain (read-only; allocates nothing).
+    fn has_lookup_memo(&self) -> bool {
+        if self.node.order == Order::Topological {
+            return false;
+        }
+        let mut node: &Arc<DepsetNode> = &self.node;
+        loop {
+            if node.flat_walks.load(std::sync::atomic::Ordering::Acquire) == FLAT_MEMOIZED {
+                return true;
+            }
+            let first = match node.order {
+                Order::Default | Order::Postorder => node.children.first(),
+                Order::Preorder if node.direct.is_empty() => node.children.first(),
+                _ => None,
+            };
+            let Some(first) = first else {
+                return false;
+            };
+            node = first;
+        }
+    }
+
     #[allow(clippy::mutable_key_type)]
     pub(crate) fn flatten(&self) -> Vec<&Item> {
         let mut result = walk(&self.node);
@@ -2149,6 +2172,20 @@ starlark::methods_static!(DEPSET_METHODS = depset_methods);
 #[starlark_module]
 fn depset_methods(builder: &mut MethodsBuilder) {
     fn to_list<'v>(this: &Depset, heap: Heap<'v>) -> anyhow::Result<Value<'v>> {
+        if this.node.empty {
+            return Ok(heap.alloc(Vec::<Value<'v>>::new()));
+        }
+        if this.node.element_type == Some(ItemType::File)
+            && this.has_lookup_memo()
+            && let Ok((files, _)) = this.flatten_files_with_memo(MemoUse::Lookup)
+        {
+            return Ok(heap.alloc(
+                files
+                    .into_iter()
+                    .map(|file| heap.alloc(file))
+                    .collect::<Vec<_>>(),
+            ));
+        }
         Ok(heap.alloc(
             this.flatten()
                 .into_iter()

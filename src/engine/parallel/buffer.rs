@@ -1005,7 +1005,9 @@ impl Board {
                 .name(format!("t3-classify-{thread}"))
                 .stack_size(64 << 20)
                 .spawn(move || {
-                    super::enter_worker_thread(arena);
+                    super::enter_worker_thread(
+                        arena.map(|a| crate::alloc_arena::worker_arena(a, thread)),
+                    );
                     let end = board.start + board.plan.len();
                     loop {
                         let from = next.fetch_add(CHUNK, Ordering::Relaxed);

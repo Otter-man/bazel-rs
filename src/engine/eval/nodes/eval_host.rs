@@ -197,7 +197,9 @@ impl<'c, 'e> EvalHost<'c, 'e> {
     }
 
     /// Schedule `deps` on the pool ahead (their `Tgt` lookups, or their
-    /// CT1 keys when the rule is known); the CT1 keys hinted.
+    /// CT1 keys when the rule is known); returns the keys this attempt should
+    /// wait on together on its next park (CT1 keys plus unloaded main-repo
+    /// `Tgt` keys, which never trigger an external repo fetch and never cycle).
     fn hint_keys(&mut self, deps: &[(Label, ConfigId)]) -> Vec<NodeKey> {
         // On the pool, or in the sequential pass while the pool serves
         // (its context schedules them; otherwise it ignores hints).
@@ -205,6 +207,7 @@ impl<'c, 'e> EvalHost<'c, 'e> {
             return Vec::new();
         }
         let mut keys = Vec::new();
+        let mut wait_tgts = Vec::new();
         let mut rules = Vec::new();
         for (label, config) in deps {
             let rule = match self.cx.peek(&NodeKey::Tgt(label.clone())) {
@@ -219,7 +222,11 @@ impl<'c, 'e> EvalHost<'c, 'e> {
                         .ok()
                         .and_then(|pkg| pkg.rule_of(label)),
                     None => {
-                        keys.push(NodeKey::Tgt(label.clone()));
+                        let key = NodeKey::Tgt(label.clone());
+                        if label.repository.is_empty() {
+                            wait_tgts.push(key.clone());
+                        }
+                        keys.push(key);
                         None
                     }
                 },
@@ -235,7 +242,7 @@ impl<'c, 'e> EvalHost<'c, 'e> {
             }
         }
         let platform_tree = self.platform_tree;
-        let hinted: Vec<NodeKey> = rules
+        let mut hinted: Vec<NodeKey> = rules
             .iter()
             .map(|(rule, config)| {
                 let no_config = no_config
@@ -255,6 +262,7 @@ impl<'c, 'e> EvalHost<'c, 'e> {
             .collect();
         keys.extend(hinted.iter().cloned());
         self.cx.hint(&keys);
+        hinted.extend(wait_tgts);
         hinted
     }
 

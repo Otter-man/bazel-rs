@@ -2046,6 +2046,10 @@ impl ExecutedTaint {
         workspace: Option<&str>,
         pointer: &Path,
         destination: &Path,
+        identity: &str,
+        manifest_path: &Path,
+        published_recorded: Option<&[u8]>,
+        class: crate::repository_slots::SlotClass,
         validate: Validate<'_>,
     ) {
         use crate::observed_fs::{self, Taint};
@@ -2061,12 +2065,83 @@ impl ExecutedTaint {
             .network
             .as_ref()
             .is_some_and(|network| std::sync::Arc::strong_count(network) > 1);
-        if !transferring
-            && matches!(
-                try_reuse_in(cache, stage_key, spec_key, workspace, validate),
-                Ok(Some(found)) if found == destination
-            )
-        {
+        if transferring || FORCE_FETCH.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        // Fast path: this thread just verified and published `destination`
+        // under `identity` and wrote `pointer` to it. Read the pointer through
+        // `observed_fs` and revalidate `published_recorded` through the
+        // recording facade exactly as `try_reuse_in` would, skipping the
+        // redundant full-tree re-hash of a tree that was just hashed and
+        // sealed. Fall back to `try_reuse_in` if another publisher raced on
+        // the pointer.
+        if let Some(recorded) = published_recorded {
+            let _owner = observed_fs::repository_owner(Some(stage_key));
+            let direct = cache.join("direct");
+            let shared = direct.join("specs").join(spec_key);
+            let check_own = |recorded: &[u8]| -> bool {
+                let recorded_ok = {
+                    let _m = timing::mark(&timing::PHASES.recorded_check);
+                    validate(destination, recorded).unwrap_or(false)
+                };
+                if !recorded_ok {
+                    return false;
+                }
+                observed_fs::repository_tree("direct", spec_key, destination, Some(manifest_path));
+                settle_slot(cache, stage_key, identity, class);
+                timing::PHASES
+                    .reused
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                true
+            };
+            match read_pointer_with(&shared, Some(stage_key)) {
+                Ok(Some(found)) if found == identity => {
+                    if check_own(recorded) {
+                        self.detail = None;
+                        self.network = None;
+                        return;
+                    }
+                    // If `shared` was valid but its recorded inputs did not
+                    // hold here, `try_reuse_in` still checks the workspace
+                    // pointer when one exists.
+                    if let Some(ws) = workspace {
+                        let own = direct.join("specs").join(workspace_pointer(spec_key, ws));
+                        if matches!(read_pointer_with(&own, Some(stage_key)), Ok(Some(id)) if id == identity)
+                            && check_own(recorded)
+                        {
+                            self.detail = None;
+                            self.network = None;
+                        }
+                    }
+                    return;
+                }
+                Ok(None) => {
+                    if let Some(ws) = workspace {
+                        observed_fs::note_selection_absent(&shared, stage_key);
+                        let own = direct.join("specs").join(workspace_pointer(spec_key, ws));
+                        match read_pointer_with(&own, Some(stage_key)) {
+                            Ok(Some(found)) if found == identity => {
+                                if check_own(recorded) {
+                                    self.detail = None;
+                                    self.network = None;
+                                }
+                                return;
+                            }
+                            Ok(None) | Err(_) => return,
+                            Ok(Some(_)) => {}
+                        }
+                    } else {
+                        return;
+                    }
+                }
+                Ok(Some(_)) => {}
+                Err(_) => return,
+            }
+        }
+        if matches!(
+            try_reuse_in(cache, stage_key, spec_key, workspace, validate),
+            Ok(Some(found)) if found == destination
+        ) {
             self.detail = None;
             self.network = None;
         }
@@ -2346,10 +2421,10 @@ where
     // records this specification's claim. The existing tree keeps the
     // derived entries its manifest records (crate::python_bytecode): they
     // are verified with it, and this execution compiles nothing.
-    let republish = !read_stable(&manifest_path)
+    let existing_recorded = read_stable(&manifest_path)
         .ok()
         .and_then(|bytes| parse_manifest(&bytes))
-        .is_some_and(|existing| {
+        .filter(|existing| {
             existing.identity == identity
                 && content_view(&existing.files) == content_view(&manifest.files)
                 && existing.spec.is_some()
@@ -2358,18 +2433,20 @@ where
                     existing.recorded.as_deref(),
                     manifest.recorded.as_deref().unwrap_or_default(),
                 )
-                && {
-                    let mut expected = manifest.files.clone();
-                    expected.extend(
-                        existing
-                            .files
-                            .into_iter()
-                            .filter(|(_, entry)| entry.derived),
-                    );
-                    verify_snapshot(&destination, &expected, verify_mode())
-                        .is_ok_and(|matched| matched)
-                }
+        })
+        .and_then(|existing| {
+            let mut expected = manifest.files.clone();
+            expected.extend(
+                existing
+                    .files
+                    .into_iter()
+                    .filter(|(_, entry)| entry.derived),
+            );
+            verify_snapshot(&destination, &expected, verify_mode())
+                .is_ok_and(|matched| matched)
+                .then_some(existing.recorded)
         });
+    let republish = existing_recorded.is_none();
     if republish && let Some(plan) = &bytecode {
         let _span = crate::timeline::span("bytecode", || stage_key.to_owned());
         if let Some(derived) = crate::python_bytecode::compile(&slot, plan)? {
@@ -2400,68 +2477,72 @@ where
         let _span = crate::timeline::span("seal", || stage_key.to_owned());
         seal_below(&slot)?;
     }
-    if republish {
-        // Quarantine names are private to this publisher, and renaming a
-        // corrupt symlink never follows it.
-        let quarantining = quarantine_lock(&locks, &trees)?;
-        let trash = tempfile::Builder::new()
-            .prefix(".trash-")
-            .tempdir_in(&trees)
-            .map(Scratch::new)
-            .map_err(|e| e.to_string())?;
-        // An ordinary slot becomes the tree (one rename); a self-referencing
-        // one stays the repository's mutable directory and a copy of it —
-        // fresh single-link files, made inside this publisher's quarantine
-        // (removed with it on every exit) — is published, with the copy's
-        // own stat fingerprints. Nothing writes into the slot meanwhile: its
-        // readers wait for this writer (crate::repository_ctx).
-        let tree_source = match class {
-            crate::repository_slots::SlotClass::Ordinary => slot.clone(),
-            crate::repository_slots::SlotClass::SelfReferencing => {
-                let copy = trash.path().join("copy");
-                crate::repository_slots::copy_tree(&slot, &copy)?;
-                seal_below(&copy)?;
-                let mut copied = sealed_view(snapshot(&copy)?);
-                if content_view(&copied) != content_view(&manifest.files) {
-                    return Err(format!(
-                        "the repository directory {} changed while it was published",
-                        slot.display()
-                    ));
+    let published_recorded = match existing_recorded {
+        Some(recorded) => recorded,
+        None => {
+            // Quarantine names are private to this publisher, and renaming a
+            // corrupt symlink never follows it.
+            let quarantining = quarantine_lock(&locks, &trees)?;
+            let trash = tempfile::Builder::new()
+                .prefix(".trash-")
+                .tempdir_in(&trees)
+                .map(Scratch::new)
+                .map_err(|e| e.to_string())?;
+            // An ordinary slot becomes the tree (one rename); a self-referencing
+            // one stays the repository's mutable directory and a copy of it —
+            // fresh single-link files, made inside this publisher's quarantine
+            // (removed with it on every exit) — is published, with the copy's
+            // own stat fingerprints. Nothing writes into the slot meanwhile: its
+            // readers wait for this writer (crate::repository_ctx).
+            let tree_source = match class {
+                crate::repository_slots::SlotClass::Ordinary => slot.clone(),
+                crate::repository_slots::SlotClass::SelfReferencing => {
+                    let copy = trash.path().join("copy");
+                    crate::repository_slots::copy_tree(&slot, &copy)?;
+                    seal_below(&copy)?;
+                    let mut copied = sealed_view(snapshot(&copy)?);
+                    if content_view(&copied) != content_view(&manifest.files) {
+                        return Err(format!(
+                            "the repository directory {} changed while it was published",
+                            slot.display()
+                        ));
+                    }
+                    // The slot's own modes before sealing (the copy was sealed
+                    // below its root before its snapshot).
+                    for (name, entry) in &mut copied {
+                        entry.unsealed = manifest.files.get(name).and_then(|slot| slot.unsealed);
+                    }
+                    manifest.files = copied;
+                    copy
                 }
-                // The slot's own modes before sealing (the copy was sealed
-                // below its root before its snapshot).
-                for (name, entry) in &mut copied {
-                    entry.unsealed = manifest.files.get(name).and_then(|slot| slot.unsealed);
-                }
-                manifest.files = copied;
-                copy
-            }
-        };
-        let _span = crate::timeline::span("install", || stage_key.to_owned());
-        let encoded = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
-        // Prepare metadata before replacing anything.
-        let mut metadata_stage = tempfile::NamedTempFile::new_in(&manifests)
-            .map_err(|e| format!("cannot stage direct manifest: {e}"))?;
-        metadata_stage
-            .write_all(&encoded)
-            .map_err(|e| e.to_string())?;
-        quarantine(&manifest_path, &trash.path().join("manifest"))?;
-        install_tree(&tree_source, &destination, &trash.path().join("tree"))?;
-        seal_root(&destination)?;
-        // These are two atomic renames, not an atomic pair. A failure/crash leaves
-        // missing metadata, which forces repair on the next evaluated invocation.
-        metadata_stage
-            .persist(&manifest_path)
-            .map_err(|e| format!("cannot publish direct manifest: {e}"))?;
-        // The publication is complete: removing the replaced tree (which
-        // may hold read-only directories) can no longer fail the command,
-        // and never follows symlinks inside our quarantine.
-        drop(trash);
-        // Explicitly: a child another thread started meanwhile may hold a
-        // copy of this descriptor (until its exec), which would keep a
-        // closed flock alive and hold off the next sweep.
-        let _ = FileExt::unlock(&quarantining);
-    }
+            };
+            let _span = crate::timeline::span("install", || stage_key.to_owned());
+            let encoded = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
+            // Prepare metadata before replacing anything.
+            let mut metadata_stage = tempfile::NamedTempFile::new_in(&manifests)
+                .map_err(|e| format!("cannot stage direct manifest: {e}"))?;
+            metadata_stage
+                .write_all(&encoded)
+                .map_err(|e| e.to_string())?;
+            quarantine(&manifest_path, &trash.path().join("manifest"))?;
+            install_tree(&tree_source, &destination, &trash.path().join("tree"))?;
+            seal_root(&destination)?;
+            // These are two atomic renames, not an atomic pair. A failure/crash leaves
+            // missing metadata, which forces repair on the next evaluated invocation.
+            metadata_stage
+                .persist(&manifest_path)
+                .map_err(|e| format!("cannot publish direct manifest: {e}"))?;
+            // The publication is complete: removing the replaced tree (which
+            // may hold read-only directories) can no longer fail the command,
+            // and never follows symlinks inside our quarantine.
+            drop(trash);
+            // Explicitly: a child another thread started meanwhile may hold a
+            // copy of this descriptor (until its exec), which would keep a
+            // closed flock alive and hold off the next sweep.
+            let _ = FileExt::unlock(&quarantining);
+            manifest.recorded
+        }
+    };
     // Publish the specification pointer after the tree it names. A crash
     // between them leaves a stale pointer, which the warm path revalidates
     // (manifest, recorded inputs, tree) before reuse, so it can only cost a
@@ -2498,6 +2579,10 @@ where
             *workspace,
             &pointer,
             &destination,
+            &identity,
+            &manifest_path,
+            published_recorded.as_deref(),
+            class,
             *validate,
         );
     }
@@ -3138,7 +3223,10 @@ fn hash_scanned(
 
 /// Copy `reader` into `sink` using a reusable 64 KiB thread-local buffer,
 /// reducing `read(2)` syscalls by 8x vs `std::io::copy`'s 8 KiB default.
-fn copy_buffered<R: Read, W: Write + ?Sized>(reader: &mut R, sink: &mut W) -> std::io::Result<u64> {
+pub(crate) fn copy_buffered<R: Read, W: Write + ?Sized>(
+    reader: &mut R,
+    sink: &mut W,
+) -> std::io::Result<u64> {
     thread_local! {
         static BUF: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0u8; 64 * 1024]);
     }
@@ -4762,6 +4850,50 @@ fn hash_threads(files: usize) -> usize {
     }
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     cores.min(8).min(files / (PARALLEL_HASH_FILES / 4)).max(1)
+}
+
+/// Map `items` in order, fanning out across up to `hash_threads(items.len())`
+/// worker threads for large batches (shared by registry, Git and builtin tree
+/// hashing/verification).
+pub(crate) fn parallel_map<T: Sync, R: Send + Sync>(
+    items: &[T],
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let threads = hash_threads(items.len());
+    if threads <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<std::sync::OnceLock<R>> =
+        items.iter().map(|_| std::sync::OnceLock::new()).collect();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                let (next, results, f) = (&next, &results, &f);
+                std::thread::Builder::new()
+                    .name("bazel-rs-hash".to_owned())
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(item) = items.get(index) else {
+                                break;
+                            };
+                            let _ = results[index].set(f(item));
+                        }
+                    })
+            })
+            .collect();
+        for worker in workers.into_iter().flatten() {
+            worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        }
+    });
+    results
+        .into_iter()
+        .zip(items)
+        .map(|(slot, item)| slot.into_inner().unwrap_or_else(|| f(item)))
+        .collect()
 }
 
 /// [`hash_scanned`] of each path, in order, side by side for many files

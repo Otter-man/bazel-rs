@@ -601,9 +601,11 @@ fn materialize_registry(
         // download only shaped the tree the records validate (the tree's
         // key names the source and its integrity). A verify shadow keeps
         // the taint (the hit materialized nothing).
-        if crate::observed_fs::reprobes_executions()
-            && published_tree_matches(&destination, &manifest_path)
-        {
+        // Still under the exclusive lock after sealing, hashing, renaming and
+        // writing the manifest: the published tree and manifest match what was
+        // just hashed, so record REPO + INTEGRITY directly without re-hashing
+        // the whole tree.
+        if crate::observed_fs::reprobes_executions() {
             crate::observed_fs::repository_tree(
                 "registry",
                 &format!("{name}@{version}"),
@@ -893,7 +895,13 @@ pub fn materialize_override<T>(
             format!("{} printed its reproducible form", spec.canonical)
         });
     }
-    if crate::observed_fs::reprobes_executions() && warm() {
+    if crate::observed_fs::reprobes_executions() {
+        crate::observed_fs::repository_tree(
+            "archive",
+            &spec.canonical,
+            &destination,
+            Some(&manifest_path),
+        );
         materialized.settle();
     }
     Ok((destination, module_file, value))
@@ -1352,13 +1360,14 @@ pub(crate) fn published_tree_matches(root: &Path, manifest: &Path) -> bool {
 }
 
 /// A regular file's SHA-256 (hex) from its path and lstat.
-type FileDigest<'a> = &'a dyn Fn(&Path, &fs::Metadata) -> Result<String, String>;
+type FileDigest<'a> = &'a (dyn Fn(&Path, &fs::Metadata) -> Result<String, String> + Sync);
 
 fn snapshot(root: &Path) -> Result<BTreeMap<String, Entry>, String> {
     snapshot_with(root, &|path, _| {
         let mut digest = Sha256::new();
         let mut file = File::open(path).map_err(|e| e.to_string())?;
-        std::io::copy(&mut file, &mut digest).map_err(|e| e.to_string())?;
+        crate::repository_store::copy_buffered(&mut file, &mut digest)
+            .map_err(|e| e.to_string())?;
         Ok(hex(&digest.finalize()))
     })
 }
@@ -1367,11 +1376,17 @@ fn snapshot_with(
     root: &Path,
     file_digest: FileDigest<'_>,
 ) -> Result<BTreeMap<String, Entry>, String> {
+    struct RegularFile {
+        name: String,
+        path: PathBuf,
+        metadata: fs::Metadata,
+        mode: u32,
+    }
     fn walk(
         root: &Path,
         dir: &Path,
         result: &mut BTreeMap<String, Entry>,
-        file_digest: FileDigest<'_>,
+        regular: &mut Vec<RegularFile>,
     ) -> Result<(), String> {
         for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
             let path = entry.map_err(|e| e.to_string())?.path();
@@ -1411,28 +1426,45 @@ fn snapshot_with(
             };
             #[cfg(not(unix))]
             let mode = u32::from(metadata.permissions().readonly());
-            let sha256 = if metadata.is_file() {
-                file_digest(&path, &metadata)?
-            } else {
-                String::new()
-            };
-            result.insert(
-                name,
-                Entry {
-                    directory: metadata.is_dir(),
+            if metadata.is_file() {
+                regular.push(RegularFile {
+                    name,
+                    path,
+                    metadata,
                     mode,
-                    sha256,
-                    symlink: None,
-                },
-            );
-            if metadata.is_dir() {
-                walk(root, &path, result, file_digest)?;
+                });
+            } else {
+                result.insert(
+                    name,
+                    Entry {
+                        directory: true,
+                        mode,
+                        sha256: String::new(),
+                        symlink: None,
+                    },
+                );
+                walk(root, &path, result, regular)?;
             }
         }
         Ok(())
     }
     let mut result = BTreeMap::new();
-    walk(root, root, &mut result, file_digest)?;
+    let mut regular = Vec::new();
+    walk(root, root, &mut result, &mut regular)?;
+    let hashes = crate::repository_store::parallel_map(&regular, |file| {
+        file_digest(&file.path, &file.metadata)
+    });
+    for (file, sha256) in regular.into_iter().zip(hashes) {
+        result.insert(
+            file.name,
+            Entry {
+                directory: false,
+                mode: file.mode,
+                sha256: sha256?,
+                symlink: None,
+            },
+        );
+    }
     Ok(result)
 }
 

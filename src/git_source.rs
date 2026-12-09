@@ -357,7 +357,16 @@ pub fn materialize<T>(
             format!("{} printed its reproducible form", canonical)
         });
     }
-    if crate::observed_fs::reprobes_executions() && warm() {
+    // Still under the exclusive lock right after sealing, hashing, renaming
+    // and persisting the manifest: record REPO + INTEGRITY directly without
+    // re-hashing the whole tree.
+    if crate::observed_fs::reprobes_executions() {
+        crate::observed_fs::repository_tree(
+            "git",
+            &spec.remote,
+            &destination,
+            Some(&manifest_path),
+        );
         fetched.settle();
         materialized.settle();
     }
@@ -1035,11 +1044,18 @@ pub(crate) fn published_tree_matches(root: &Path, manifest: &Path, key: &str) ->
 }
 
 fn snapshot(root: &Path, normalize: bool) -> Result<BTreeMap<String, Entry>, String> {
+    struct RegularFile {
+        name: String,
+        path: PathBuf,
+        metadata: fs::Metadata,
+        mode: u32,
+    }
     fn visit(
         root: &Path,
         path: &Path,
         normalize: bool,
         files: &mut BTreeMap<String, Entry>,
+        regular: &mut Vec<RegularFile>,
     ) -> Result<(), String> {
         let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
         let name = path
@@ -1080,30 +1096,14 @@ fn snapshot(root: &Path, normalize: bool) -> Result<BTreeMap<String, Entry>, Str
         }
         if let EntryKind::Symlink { target } = &entry.kind {
             entry.size = target.len() as u64;
-        } else if entry.kind == EntryKind::File && !normalize {
-            // The warm check of a published (sealed) tree: a file's digest
-            // comes from the digest memo when it records the path in
-            // exactly its current state (dev, inode, size, mtime, ctime;
-            // recorded only when settled), as for registry trees
-            // (materializer::tree_matches); under --verify_repo_tampering
-            // every file is read (digest_memo::repository_table).
-            let sha256 = crate::digest_memo::file_sha256(
-                path,
-                &metadata,
-                crate::digest_memo::Use::Git,
-                |file| {
-                    crate::digest_memo::sha256_reader(file, metadata.len())
-                        .map(|(sha256, _)| sha256)
-                },
-            )
-            .map_err(|e| e.to_string())?;
-            entry.size = metadata.len();
-            entry.sha256 = crate::digest_memo::hex(&sha256);
         } else if entry.kind == EntryKind::File {
-            let mut digest = Sha256::new();
-            let mut input = File::open(path).map_err(|e| e.to_string())?;
-            entry.size = std::io::copy(&mut input, &mut digest).map_err(|e| e.to_string())?;
-            entry.sha256 = format!("{:x}", digest.finalize());
+            regular.push(RegularFile {
+                name,
+                path: path.to_path_buf(),
+                metadata,
+                mode: entry.mode,
+            });
+            return Ok(());
         }
         let directory = entry.kind == EntryKind::Directory;
         files.insert(name, entry);
@@ -1114,6 +1114,7 @@ fn snapshot(root: &Path, normalize: bool) -> Result<BTreeMap<String, Entry>, Str
                     &child.map_err(|e| e.to_string())?.path(),
                     normalize,
                     files,
+                    regular,
                 )?;
             }
         }
@@ -1121,7 +1122,48 @@ fn snapshot(root: &Path, normalize: bool) -> Result<BTreeMap<String, Entry>, Str
     }
     required_directory(root)?;
     let mut files = BTreeMap::new();
-    visit(root, root, normalize, &mut files)?;
+    let mut regular = Vec::new();
+    visit(root, root, normalize, &mut files, &mut regular)?;
+    let hashes =
+        crate::repository_store::parallel_map(&regular, |file| -> Result<(u64, String), String> {
+            if !normalize {
+                // The warm check of a published (sealed) tree: a file's digest
+                // comes from the digest memo when it records the path in
+                // exactly its current state (dev, inode, size, mtime, ctime;
+                // recorded only when settled), as for registry trees
+                // (materializer::tree_matches); under --verify_repo_tampering
+                // every file is read (digest_memo::repository_table).
+                let sha256 = crate::digest_memo::file_sha256(
+                    &file.path,
+                    &file.metadata,
+                    crate::digest_memo::Use::Git,
+                    |opened| {
+                        crate::digest_memo::sha256_reader(opened, file.metadata.len())
+                            .map(|(sha256, _)| sha256)
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+                Ok((file.metadata.len(), crate::digest_memo::hex(&sha256)))
+            } else {
+                let mut digest = Sha256::new();
+                let mut input = File::open(&file.path).map_err(|e| e.to_string())?;
+                let size = crate::repository_store::copy_buffered(&mut input, &mut digest)
+                    .map_err(|e| e.to_string())?;
+                Ok((size, format!("{:x}", digest.finalize())))
+            }
+        });
+    for (file, result) in regular.into_iter().zip(hashes) {
+        let (size, sha256) = result?;
+        files.insert(
+            file.name,
+            Entry {
+                kind: EntryKind::File,
+                mode: file.mode,
+                size,
+                sha256,
+            },
+        );
+    }
     let mut regular_files = BTreeSet::new();
     let mut links = BTreeMap::new();
     for (name, entry) in &files {
