@@ -245,60 +245,6 @@ impl Key {
             owned,
         })
     }
-
-    /// [`Key::of`] directly from stat fields (used by Linux `statx` paths).
-    pub fn of_fields(
-        device: u64,
-        inode: u64,
-        size: u64,
-        mtime: (i64, i64),
-        ctime: (i64, i64),
-        btime: Option<(i64, i64)>,
-        owned: bool,
-    ) -> Option<Self> {
-        let mtime_ns = nanos(mtime.0, mtime.1)?;
-        let change_ns = if owned {
-            let (secs, ns) = btime?;
-            nanos(secs, ns)?
-        } else {
-            nanos(ctime.0, ctime.1)?
-        };
-        Some(Self {
-            device,
-            inode,
-            size,
-            mtime_ns,
-            change_ns,
-            owned,
-        })
-    }
-}
-
-/// [`settled`] directly from stat fields (used by Linux `statx` paths).
-pub fn settled_fields(
-    mtime: (i64, i64),
-    ctime: (i64, i64),
-    btime: Option<(i64, i64)>,
-    start: SystemTime,
-    owned: bool,
-) -> bool {
-    let change = if owned && cfg!(target_os = "linux") {
-        btime.unwrap_or(ctime)
-    } else {
-        ctime
-    };
-    [mtime, change].into_iter().all(|(seconds, nanoseconds)| {
-        u64::try_from(seconds)
-            .ok()
-            .and_then(|seconds| {
-                UNIX_EPOCH.checked_add(Duration::new(
-                    seconds,
-                    nanoseconds.clamp(0, 999_999_999) as u32,
-                ))
-            })
-            .and_then(|time| time.checked_add(RACY_MARGIN))
-            .is_some_and(|time| time <= start)
-    })
 }
 
 /// Whether a file with `metadata` was settled at `start`: its mtime and

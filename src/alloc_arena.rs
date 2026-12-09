@@ -47,52 +47,6 @@ pub fn current() -> Option<u32> {
     None
 }
 
-/// Number of jemalloc arenas shared by analysis/eval worker pools
-/// (coordinator's arena plus lazily created extra arenas: cuts single-arena
-/// lock contention across 32-64 worker threads while keeping the arena count
-/// small so `purge()` keeps peak RSS tight).
-const WORKER_ARENAS: usize = 4;
-
-/// Return an arena from the small worker arena pool (`[base, extra_1, ...]`):
-/// slot 0 is `base` (the coordinator's arena); slots `1..WORKER_ARENAS` are
-/// created once via `arenas.create` (falling back to `base` on error or
-/// without jemalloc).
-pub fn worker_arena(base: u32, worker_index: usize) -> u32 {
-    let slot = worker_index % WORKER_ARENAS;
-    if slot == 0 {
-        return base;
-    }
-    #[cfg(feature = "jemalloc")]
-    {
-        static EXTRAS: std::sync::OnceLock<[Option<u32>; WORKER_ARENAS - 1]> =
-            std::sync::OnceLock::new();
-        let extras = EXTRAS.get_or_init(|| {
-            std::array::from_fn(|_| {
-                let mut created: u32 = 0;
-                let mut length = std::mem::size_of::<u32>();
-                // SAFETY: `arenas.create` is a read-only `unsigned` control
-                // that returns a newly created arena index; we pass a valid
-                // `u32` pointer and size, and no input value.
-                let status = unsafe {
-                    tikv_jemalloc_sys::mallctl(
-                        c"arenas.create".as_ptr(),
-                        (&raw mut created).cast(),
-                        &raw mut length,
-                        std::ptr::null_mut(),
-                        0,
-                    )
-                };
-                (status == 0 && length == std::mem::size_of::<u32>()).then_some(created)
-            })
-        });
-        extras[slot - 1].unwrap_or(base)
-    }
-    #[cfg(not(feature = "jemalloc"))]
-    {
-        base
-    }
-}
-
 /// Allocate in `arena` (an index `current` returned) from now on; whether
 /// jemalloc accepted it.
 pub fn bind(arena: u32) -> bool {
@@ -234,29 +188,5 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(seen, Some(arena));
-    }
-
-    #[test]
-    fn worker_arena_pool_binds_distinct_arenas() {
-        if super::binding_disabled() {
-            return;
-        }
-        let Some(base) = super::current() else {
-            return;
-        };
-        assert_eq!(super::worker_arena(base, 0), base);
-        let a1 = super::worker_arena(base, 1);
-        let a2 = super::worker_arena(base, 2);
-        assert_eq!(super::worker_arena(base, super::WORKER_ARENAS), base);
-        assert_eq!(super::worker_arena(base, super::WORKER_ARENAS + 1), a1);
-        let seen = std::thread::spawn(move || {
-            assert!(super::bind(a1));
-            let first = super::current();
-            assert!(super::bind(a2));
-            (first, super::current())
-        })
-        .join()
-        .unwrap();
-        assert_eq!(seen, (Some(a1), Some(a2)));
     }
 }

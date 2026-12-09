@@ -546,9 +546,7 @@ impl AnalysisPool {
                 .name(format!("analysis-{index}"))
                 .stack_size(LOADING_WORKER_STACK)
                 .spawn(move || {
-                    enter_worker_thread(
-                        coordinator_arena.map(|a| crate::alloc_arena::worker_arena(a, index)),
-                    );
+                    enter_worker_thread(coordinator_arena);
                     /// The job's end counted (also when it unwinds).
                     struct Done<'a>(&'a JobQueue);
                     impl Drop for Done<'_> {

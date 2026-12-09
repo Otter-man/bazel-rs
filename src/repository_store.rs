@@ -947,6 +947,17 @@ pub fn workspace_pointer(spec_key: &str, workspace: &str) -> String {
 /// pointer followed is read; the specification pointer's absence is
 /// recorded for the analysis snapshot when the workspace's pointer is then
 /// followed (a later shared publication must be seen).
+/// A publication this thread just verified, sealed and installed in
+/// [`materialize_inner`], passed to [`try_reuse_inner`] during
+/// [`ExecutedTaint::reprobe`] so it skips the redundant full-tree re-hash
+/// while running the exact same pointer/workspace/recorded-input checks.
+#[derive(Clone, Copy)]
+struct JustPublished<'a> {
+    identity: &'a str,
+    recorded: &'a [u8],
+    class: crate::repository_slots::SlotClass,
+}
+
 pub fn try_reuse_in<V>(
     cache: &Path,
     stage_key: &str,
@@ -957,6 +968,17 @@ pub fn try_reuse_in<V>(
 where
     V: Fn(&Path, &[u8]) -> Result<bool, String>,
 {
+    try_reuse_inner(cache, stage_key, spec_key, workspace, None, &validate)
+}
+
+fn try_reuse_inner(
+    cache: &Path,
+    stage_key: &str,
+    spec_key: &str,
+    workspace: Option<&str>,
+    just_published: Option<JustPublished<'_>>,
+    validate: Validate<'_>,
+) -> Result<Option<PathBuf>, String> {
     if FORCE_FETCH.load(std::sync::atomic::Ordering::Relaxed) {
         return Ok(None);
     }
@@ -965,7 +987,14 @@ where
     let _owner = crate::observed_fs::repository_owner(Some(stage_key));
     let direct = cache.join("direct");
     let shared = direct.join("specs").join(spec_key);
-    let found = reuse_through(cache, &shared, stage_key, spec_key, &validate)?;
+    let found = reuse_through(
+        cache,
+        &shared,
+        stage_key,
+        spec_key,
+        just_published,
+        validate,
+    )?;
     match (found, workspace) {
         (Reuse::Found(root), _) => Ok(Some(root)),
         (_, None) => Ok(None),
@@ -977,7 +1006,7 @@ where
                 .join("specs")
                 .join(workspace_pointer(spec_key, workspace));
             Ok(
-                match reuse_through(cache, &own, stage_key, spec_key, &validate)? {
+                match reuse_through(cache, &own, stage_key, spec_key, just_published, validate)? {
                     Reuse::Found(root) => Some(root),
                     Reuse::NoPointer | Reuse::Invalid => None,
                 },
@@ -1070,6 +1099,7 @@ fn reuse_through(
     pointer: &Path,
     stage_key: &str,
     spec_key: &str,
+    just_published: Option<JustPublished<'_>>,
     validate: Validate<'_>,
 ) -> Result<Reuse, String> {
     let direct = &cache.join("direct");
@@ -1078,6 +1108,23 @@ fn reuse_through(
     };
     let destination = direct.join("trees").join(&identity);
     let manifest_path = direct.join("manifests").join(format!("{identity}.json"));
+    if let Some(published) = just_published
+        && published.identity == identity
+    {
+        let recorded_ok = {
+            let _m = timing::mark(&timing::PHASES.recorded_check);
+            validate(&destination, published.recorded).unwrap_or(false)
+        };
+        if !recorded_ok {
+            return Ok(Reuse::Invalid);
+        }
+        crate::observed_fs::repository_tree("direct", spec_key, &destination, Some(&manifest_path));
+        settle_slot(cache, stage_key, &identity, published.class);
+        timing::PHASES
+            .reused
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Ok(Reuse::Found(destination));
+    }
     let (bytes, existing) = {
         let _m = timing::mark(&timing::PHASES.manifest_read);
         // A missing manifest under a valid pointer may be a republication
@@ -2046,10 +2093,7 @@ impl ExecutedTaint {
         workspace: Option<&str>,
         pointer: &Path,
         destination: &Path,
-        identity: &str,
-        manifest_path: &Path,
-        published_recorded: Option<&[u8]>,
-        class: crate::repository_slots::SlotClass,
+        just_published: Option<JustPublished<'_>>,
         validate: Validate<'_>,
     ) {
         use crate::observed_fs::{self, Taint};
@@ -2065,83 +2109,12 @@ impl ExecutedTaint {
             .network
             .as_ref()
             .is_some_and(|network| std::sync::Arc::strong_count(network) > 1);
-        if transferring || FORCE_FETCH.load(std::sync::atomic::Ordering::Relaxed) {
-            return;
-        }
-        // Fast path: this thread just verified and published `destination`
-        // under `identity` and wrote `pointer` to it. Read the pointer through
-        // `observed_fs` and revalidate `published_recorded` through the
-        // recording facade exactly as `try_reuse_in` would, skipping the
-        // redundant full-tree re-hash of a tree that was just hashed and
-        // sealed. Fall back to `try_reuse_in` if another publisher raced on
-        // the pointer.
-        if let Some(recorded) = published_recorded {
-            let _owner = observed_fs::repository_owner(Some(stage_key));
-            let direct = cache.join("direct");
-            let shared = direct.join("specs").join(spec_key);
-            let check_own = |recorded: &[u8]| -> bool {
-                let recorded_ok = {
-                    let _m = timing::mark(&timing::PHASES.recorded_check);
-                    validate(destination, recorded).unwrap_or(false)
-                };
-                if !recorded_ok {
-                    return false;
-                }
-                observed_fs::repository_tree("direct", spec_key, destination, Some(manifest_path));
-                settle_slot(cache, stage_key, identity, class);
-                timing::PHASES
-                    .reused
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                true
-            };
-            match read_pointer_with(&shared, Some(stage_key)) {
-                Ok(Some(found)) if found == identity => {
-                    if check_own(recorded) {
-                        self.detail = None;
-                        self.network = None;
-                        return;
-                    }
-                    // If `shared` was valid but its recorded inputs did not
-                    // hold here, `try_reuse_in` still checks the workspace
-                    // pointer when one exists.
-                    if let Some(ws) = workspace {
-                        let own = direct.join("specs").join(workspace_pointer(spec_key, ws));
-                        if matches!(read_pointer_with(&own, Some(stage_key)), Ok(Some(id)) if id == identity)
-                            && check_own(recorded)
-                        {
-                            self.detail = None;
-                            self.network = None;
-                        }
-                    }
-                    return;
-                }
-                Ok(None) => {
-                    if let Some(ws) = workspace {
-                        observed_fs::note_selection_absent(&shared, stage_key);
-                        let own = direct.join("specs").join(workspace_pointer(spec_key, ws));
-                        match read_pointer_with(&own, Some(stage_key)) {
-                            Ok(Some(found)) if found == identity => {
-                                if check_own(recorded) {
-                                    self.detail = None;
-                                    self.network = None;
-                                }
-                                return;
-                            }
-                            Ok(None) | Err(_) => return,
-                            Ok(Some(_)) => {}
-                        }
-                    } else {
-                        return;
-                    }
-                }
-                Ok(Some(_)) => {}
-                Err(_) => return,
-            }
-        }
-        if matches!(
-            try_reuse_in(cache, stage_key, spec_key, workspace, validate),
-            Ok(Some(found)) if found == destination
-        ) {
+        if !transferring
+            && matches!(
+                try_reuse_inner(cache, stage_key, spec_key, workspace, just_published, validate),
+                Ok(Some(found)) if found == destination
+            )
+        {
             self.detail = None;
             self.network = None;
         }
@@ -2572,6 +2545,11 @@ where
     ) = (&probe, executed_taint.take())
     {
         let _span = crate::timeline::span("reprobe", || stage_key.to_owned());
+        let just_published = published_recorded.as_deref().map(|recorded| JustPublished {
+            identity: &identity,
+            recorded,
+            class,
+        });
         taint.reprobe(
             cache,
             stage_key,
@@ -2579,10 +2557,7 @@ where
             *workspace,
             &pointer,
             &destination,
-            &identity,
-            &manifest_path,
-            published_recorded.as_deref(),
-            class,
+            just_published,
             *validate,
         );
     }

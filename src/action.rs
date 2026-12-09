@@ -2044,114 +2044,6 @@ const LINKED_READ_ATTEMPTS: u32 = 10;
 /// which the change time stayed put gives a digest: an in-place rewrite that
 /// restored the size and modification time is read again, never taken for
 /// the old content.
-/// Lightweight stat snapshot populated from a single `statx` syscall on Linux
-/// (or from `fs::Metadata` elsewhere), avoiding `openat(O_PATH)` + `fstat` +
-/// `close` triples on hot staging and blob validation paths.
-#[derive(Clone, Copy)]
-struct EntryMeta {
-    is_file: bool,
-    mode: u32,
-    device: u64,
-    inode: u64,
-    size: u64,
-    mtime: (i64, i64),
-    ctime: (i64, i64),
-    btime: Option<(i64, i64)>,
-}
-
-impl EntryMeta {
-    fn from_metadata(metadata: &fs::Metadata) -> Self {
-        Self {
-            is_file: metadata.is_file(),
-            mode: metadata.permissions().mode() & 0o7777,
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            size: metadata.size(),
-            mtime: (metadata.mtime(), metadata.mtime_nsec()),
-            ctime: (metadata.ctime(), metadata.ctime_nsec()),
-            btime: birth_time(metadata),
-        }
-    }
-
-    fn file_key(&self, owned: bool) -> FileKey {
-        FileKey {
-            owned,
-            device: self.device,
-            inode: self.inode,
-            size: self.size,
-            mtime: self.mtime,
-            ctime: if owned {
-                self.btime.unwrap_or((0, 0))
-            } else {
-                self.ctime
-            },
-        }
-    }
-
-    fn inode_state(&self) -> InodeState {
-        InodeState {
-            inode: self.inode,
-            size: self.size,
-            mtime: self.mtime,
-            mode: self.mode,
-        }
-    }
-
-    fn digest_key(&self, owned: bool) -> Option<crate::digest_memo::Key> {
-        crate::digest_memo::Key::of_fields(
-            self.device,
-            self.inode,
-            self.size,
-            self.mtime,
-            self.ctime,
-            self.btime,
-            owned,
-        )
-    }
-
-    fn settled(&self, start: SystemTime, owned: bool) -> bool {
-        crate::digest_memo::settled_fields(self.mtime, self.ctime, self.btime, start, owned)
-    }
-
-    fn modified_before_margin(&self, start: SystemTime) -> bool {
-        u64::try_from(self.mtime.0)
-            .ok()
-            .and_then(|seconds| {
-                SystemTime::UNIX_EPOCH.checked_add(Duration::new(
-                    seconds,
-                    u32::try_from(self.mtime.1.clamp(0, 999_999_999)).unwrap_or(0),
-                ))
-            })
-            .and_then(|time| time.checked_add(crate::digest_memo::RACY_MARGIN))
-            .is_some_and(|time| time <= start)
-    }
-}
-
-fn hash_linked_file_meta(
-    path: &Path,
-    metadata: EntryMeta,
-) -> Result<(Sha256Digest, EntryMeta), String> {
-    let mut before = metadata;
-    let mut attempts = 1;
-    loop {
-        match hash_file_from_meta(path, before, false, false) {
-            Err(error)
-                if error.ends_with(CHANGED_WHILE_READ) && attempts < LINKED_READ_ATTEMPTS =>
-            {
-                let now = EntryMeta::from_metadata(
-                    &fs::symlink_metadata(path).map_err(|e| io_error("cannot inspect", path, e))?,
-                );
-                if now.device != before.device || now.inode_state() != before.inode_state() {
-                    return Err(error);
-                }
-                attempts += 1;
-                before = now;
-            }
-            result => return result,
-        }
-    }
-}
-
 fn hash_linked_file(
     path: &Path,
     metadata: fs::Metadata,
@@ -2244,27 +2136,20 @@ fn hash_file_from(
     owned: bool,
     publishing: bool,
 ) -> Result<(Sha256Digest, fs::Metadata), String> {
-    let meta = EntryMeta::from_metadata(&before);
-    let (digest, _) = hash_file_from_meta(path, meta, owned, publishing)?;
-    Ok((digest, before))
-}
-
-fn hash_file_from_meta(
-    path: &Path,
-    before: EntryMeta,
-    owned: bool,
-    publishing: bool,
-) -> Result<(Sha256Digest, EntryMeta), String> {
     thread_local! {
         /// Reusable read scratch buffer per worker thread, avoiding a heap
         /// allocation + zero-fill on every hashed file.
         static HASH_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let key = before.file_key(owned);
+    let key = file_key(&before, owned);
     // (table, its key, whether `path` is a repository tree file).
     let table = digest_table().filter(|_| !publishing).and_then(|table| {
         let tree = owned && table.area(path) == crate::digest_memo::Area::Tree;
-        Some((table, before.digest_key(owned && !tree)?, tree))
+        Some((
+            table,
+            crate::digest_memo::Key::of(&before, owned && !tree)?,
+            tree,
+        ))
     });
     if let Some((digest, settled_state)) = memoized(path, &key) {
         // A settled state this process read, maybe through another path (a
@@ -2283,17 +2168,17 @@ fn hash_file_from_meta(
         // A record of this path in exactly this state. It answers for other
         // paths of the inode only once the state is settled.
         let digest = Sha256Digest(sha256);
-        if before.settled(SystemTime::now(), owned) {
+        if settled(&before, SystemTime::now(), owned) {
             remember_settled(key, digest);
         }
         return Ok((digest, before));
     }
-    crate::digest_memo::count_hashed(crate::digest_memo::Use::Action, before.size);
+    crate::digest_memo::count_hashed(crate::digest_memo::Use::Action, before.size());
     let start = SystemTime::now();
     let mut file =
         crate::fd_budget::open_reader(path).map_err(|e| io_error("cannot read", path, e))?;
     let mut hash = Sha256::new();
-    let capacity = usize::try_from(before.size).map_or(BUFFER_BYTES, |size| {
+    let capacity = usize::try_from(before.size()).map_or(BUFFER_BYTES, |size| {
         size.saturating_add(1).min(BUFFER_BYTES)
     });
     HASH_BUF.with(|buf| -> Result<(), String> {
@@ -2442,32 +2327,23 @@ fn remember_published(cas: &Path, entry: &Path, path: &Path, input: &Input) {
 /// every path of its inode, a racy one by this path only
 /// ([`DigestMemo::produced`]); and in the persistent memo (trusted: derived
 /// from what this process knows; it never causes a save by itself).
-fn remember_owned_meta(
-    path: &Path,
-    metadata: &EntryMeta,
-    digest: Sha256Digest,
-    entry: Option<&Path>,
-) {
-    let key = metadata.file_key(true);
-    if metadata.settled(SystemTime::now(), true) {
-        remember_settled(key, digest);
-    } else {
-        remember_produced(path, key, digest, entry);
-    }
-    if let Some(table) = digest_table()
-        && let Some(table_key) = metadata.digest_key(true)
-    {
-        table.remember(path, table_key, digest.0, true);
-    }
-}
-
 fn remember_owned(
     path: &Path,
     metadata: &fs::Metadata,
     digest: Sha256Digest,
     entry: Option<&Path>,
 ) {
-    remember_owned_meta(path, &EntryMeta::from_metadata(metadata), digest, entry);
+    let key = file_key(metadata, true);
+    if settled(metadata, SystemTime::now(), true) {
+        remember_settled(key, digest);
+    } else {
+        remember_produced(path, key, digest, entry);
+    }
+    if let Some(table) = digest_table()
+        && let Some(table_key) = crate::digest_memo::Key::of(metadata, true)
+    {
+        table.remember(path, table_key, digest.0, true);
+    }
 }
 
 fn owned_by(root: Option<&Path>, path: &Path) -> bool {
@@ -5511,13 +5387,13 @@ thread_local! {
 /// directory). Returns the directory descriptor used, for the inspection
 /// after the process ([`check_staged`]); outside staging, or when the
 /// directory cannot be opened, the path is inspected as before.
-fn tree_file_metadata(path: &Path) -> io::Result<(EntryMeta, Option<Arc<TreeDirectory>>)> {
+fn tree_file_metadata(path: &Path) -> io::Result<(fs::Metadata, Option<Arc<TreeDirectory>>)> {
     match tree_directory(path) {
         Some(directory) => {
             let metadata = metadata_at(&directory, path)?;
             Ok((metadata, Some(directory)))
         }
-        None => Ok((EntryMeta::from_metadata(&fs::symlink_metadata(path)?), None)),
+        None => Ok((fs::symlink_metadata(path)?, None)),
     }
 }
 
@@ -5575,57 +5451,19 @@ impl TreeDirectory {
 }
 
 /// `lstat` of the file named by `path`'s last component in `directory`.
-fn metadata_at(directory: &TreeDirectory, path: &Path) -> io::Result<EntryMeta> {
+fn metadata_at(directory: &TreeDirectory, path: &Path) -> io::Result<fs::Metadata> {
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::other("a path without a file name"))?;
     fd_metadata_at(&directory.fd, name)
 }
 
-/// `lstat` of `name` (one component) in the open `directory`: a single `statx`
-/// syscall on Linux (birth time included), or `openat(O_PATH | O_NOFOLLOW)` +
-/// `fstat` elsewhere.
-#[cfg(target_os = "linux")]
-fn fd_metadata_at(directory: &std::os::fd::OwnedFd, name: &OsStr) -> io::Result<EntryMeta> {
-    use rustix::fs::{AtFlags, FileType, StatxFlags, makedev, statx};
-    let stat = statx(
-        directory,
-        name,
-        AtFlags::SYMLINK_NOFOLLOW,
-        StatxFlags::BASIC_STATS | StatxFlags::BTIME,
-    )
-    .map_err(io::Error::from)?;
-    let raw_mode = u32::from(stat.stx_mode);
-    // The birth time exactly where std's metadata has one ([`birth_time`]):
-    // std reads statx only on glibc; on musl (the static release builds) its
-    // `created()` fails. A key from this statx and one from std's lstat of
-    // the same unchanged file must be equal, else a fresh blob looks damaged
-    // and is removed (the 0.5.16 musl release smoke: `cannot read
-    // cas/<digest>-555`).
-    let btime = if cfg!(target_env = "gnu")
-        && stat.stx_mask & StatxFlags::BTIME.bits() != 0
-        && stat.stx_btime.tv_sec >= 0
-    {
-        Some((stat.stx_btime.tv_sec, i64::from(stat.stx_btime.tv_nsec)))
-    } else {
-        None
-    };
-    Ok(EntryMeta {
-        is_file: FileType::from_raw_mode(raw_mode) == FileType::RegularFile,
-        mode: raw_mode & 0o7777,
-        device: makedev(stat.stx_dev_major, stat.stx_dev_minor),
-        inode: stat.stx_ino,
-        size: stat.stx_size,
-        mtime: (stat.stx_mtime.tv_sec, i64::from(stat.stx_mtime.tv_nsec)),
-        ctime: (stat.stx_ctime.tv_sec, i64::from(stat.stx_ctime.tv_nsec)),
-        btime,
-    })
-}
-
-#[cfg(not(target_os = "linux"))]
-fn fd_metadata_at(directory: &std::os::fd::OwnedFd, name: &OsStr) -> io::Result<EntryMeta> {
+/// `lstat` of `name` (one component) in the open `directory`: the entry
+/// opened as a path (`O_PATH | O_NOFOLLOW`, a symlink as itself), then
+/// `fstat` (std's metadata, birth time included).
+fn fd_metadata_at(directory: &std::os::fd::OwnedFd, name: &OsStr) -> io::Result<fs::Metadata> {
     let fd = crate::platform::open_entry_nofollow(directory, name)?;
-    Ok(EntryMeta::from_metadata(&fs::File::from(fd).metadata()?))
+    fs::File::from(fd).metadata()
 }
 
 /// `lstat` of a file of the store `cas/` (a blob or a distinct copy)
@@ -5634,14 +5472,14 @@ fn fd_metadata_at(directory: &std::os::fd::OwnedFd, name: &OsStr) -> io::Result<
 /// directories, which every job shares, serialize on an overlay
 /// filesystem. Any other path, or a store directory that cannot be opened,
 /// is inspected by path.
-fn store_metadata(path: &Path) -> io::Result<EntryMeta> {
+fn store_metadata(path: &Path) -> io::Result<fs::Metadata> {
     thread_local! {
         /// This thread's descriptor of the store directory it inspected last.
         static STORE: std::cell::RefCell<Option<(PathBuf, Arc<std::os::fd::OwnedFd>)>> =
             const { std::cell::RefCell::new(None) };
     }
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-        return Ok(EntryMeta::from_metadata(&fs::symlink_metadata(path)?));
+        return fs::symlink_metadata(path);
     };
     let directory = STORE.with(|store| {
         let mut store = store.borrow_mut();
@@ -5666,11 +5504,11 @@ fn store_metadata(path: &Path) -> io::Result<EntryMeta> {
             // descriptor goes.
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 STORE.with(|store| *store.borrow_mut() = None);
-                Ok(EntryMeta::from_metadata(&fs::symlink_metadata(path)?))
+                fs::symlink_metadata(path)
             }
             result => result,
         },
-        None => Ok(EntryMeta::from_metadata(&fs::symlink_metadata(path)?)),
+        None => fs::symlink_metadata(path),
     }
 }
 
@@ -5840,92 +5678,6 @@ fn declared_input(
 /// a time: `fs::remove_dir_all` keeps one open per level of the tree, about
 /// ten for an action's work directory, for every action cleaning up at once
 /// (crate::fd_budget).
-#[cfg(target_os = "linux")]
-fn remove_directory(path: &Path) -> io::Result<()> {
-    use rustix::fs::{
-        AtFlags, FileType, Mode, OFlags, RawDir, fchmod, fstat, openat, statat, unlinkat,
-    };
-    use std::ffi::{CStr, OsStr};
-    use std::mem::MaybeUninit;
-
-    if !fs::symlink_metadata(path)?.is_dir() {
-        return fs::remove_dir_all(path);
-    }
-    let mut pending = vec![path.to_path_buf()];
-    let mut directories = Vec::new();
-    let mut dir_buf = vec![MaybeUninit::<u8>::uninit(); 32 * 1024];
-    let mut files_buf: Vec<u8> = Vec::new();
-    let mut file_ranges: Vec<(usize, usize)> = Vec::new();
-    let open_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    while let Some(directory) = pending.pop() {
-        let dir_fd = match crate::fd_budget::retry(|| {
-            openat(rustix::fs::CWD, &directory, open_flags, Mode::empty()).map_err(io::Error::from)
-        }) {
-            Ok(fd) => fd,
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                let meta = fs::symlink_metadata(&directory)?;
-                fs::set_permissions(
-                    &directory,
-                    fs::Permissions::from_mode(meta.permissions().mode() | 0o700),
-                )?;
-                crate::fd_budget::retry(|| {
-                    openat(rustix::fs::CWD, &directory, open_flags, Mode::empty())
-                        .map_err(io::Error::from)
-                })?
-            }
-            Err(error) => return Err(error),
-        };
-        let stat = fstat(&dir_fd).map_err(io::Error::from)?;
-        if stat.st_mode & 0o700 != 0o700 {
-            fchmod(&dir_fd, Mode::from_raw_mode((stat.st_mode & 0o777) | 0o700))
-                .map_err(io::Error::from)?;
-        }
-        // Drain getdents completely before unlinking so filesystem directory
-        // btree rebalancing cannot skip entries, while keeping only one dir fd
-        // open at a time and avoiding per-file PathBuf allocations or full-path
-        // kernel lookups.
-        files_buf.clear();
-        file_ranges.clear();
-        let mut iter = RawDir::new(&dir_fd, &mut dir_buf);
-        while let Some(entry) = iter.next() {
-            let entry = entry.map_err(io::Error::from)?;
-            let name = entry.file_name();
-            let bytes = name.to_bytes();
-            if bytes == b"." || bytes == b".." {
-                continue;
-            }
-            let is_dir = match entry.file_type() {
-                FileType::Directory => true,
-                FileType::Unknown => {
-                    let child = statat(&dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)
-                        .map_err(io::Error::from)?;
-                    FileType::from_raw_mode(child.st_mode) == FileType::Directory
-                }
-                _ => false,
-            };
-            if is_dir {
-                pending.push(directory.join(OsStr::from_bytes(bytes)));
-            } else {
-                let start = files_buf.len();
-                files_buf.extend_from_slice(name.to_bytes_with_nul());
-                file_ranges.push((start, files_buf.len()));
-            }
-        }
-        for &(start, end) in &file_ranges {
-            let name = CStr::from_bytes_with_nul(&files_buf[start..end])
-                .expect("dirent name carries trailing NUL");
-            unlinkat(&dir_fd, name, AtFlags::empty()).map_err(io::Error::from)?;
-        }
-        drop(dir_fd);
-        directories.push(directory);
-    }
-    for directory in directories.iter().rev() {
-        fs::remove_dir(directory)?;
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
 fn remove_directory(path: &Path) -> io::Result<()> {
     if !fs::symlink_metadata(path)?.is_dir() {
         return fs::remove_dir_all(path);
@@ -6063,22 +5815,22 @@ fn blob_valid(blob: &Path, input: &Input) -> Result<bool, String> {
 }
 
 /// [`blob_valid`] with the valid blob's metadata (its one inspection).
-fn blob_metadata(blob: &Path, input: &Input) -> Result<Option<EntryMeta>, String> {
+fn blob_metadata(blob: &Path, input: &Input) -> Result<Option<fs::Metadata>, String> {
     let metadata = match store_metadata(blob) {
         Ok(metadata) => metadata,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io_error("cannot inspect", blob, e)),
     };
-    let intact = metadata.is_file
-        && metadata.mode == blob_mode(input)
-        && metadata.size == input.size
-        && match memoized_digest(blob, &metadata.file_key(true)) {
+    let intact = metadata.is_file()
+        && metadata.permissions().mode() & 0o7777 == blob_mode(input)
+        && metadata.size() == input.size
+        && match memoized_digest(blob, &file_key(&metadata, true)) {
             Some(digest) => digest == input.digest,
             None => {
-                let intact = hash_file_from_meta(blob, metadata, true, false)
+                let intact = hash_file_from(blob, metadata.clone(), true, false)
                     .is_ok_and(|(digest, _)| digest == input.digest);
                 if intact {
-                    remember_owned_meta(blob, &metadata, input.digest, None);
+                    remember_owned(blob, &metadata, input.digest, None);
                 }
                 intact
             }
@@ -6533,7 +6285,7 @@ fn stage_file<'a>(
         };
         if let Some((ensured, metadata)) = current
             && ensured == *blob
-            && metadata.inode_state() == *state
+            && inode_state(&metadata) == *state
         {
             staging_part(PART_BLOB_ENSURE, &mut clock);
             staged.push(StagedFile {
@@ -6648,16 +6400,19 @@ fn stage_tree_link(
             input.path.display()
         )
     };
-    if !metadata.is_file || metadata.size != input.size || metadata.mode != input.mode {
+    if !metadata.is_file()
+        || metadata.size() != input.size
+        || metadata.permissions().mode() & 0o7777 != input.mode
+    {
         return Err(changed());
     }
-    let (digest, metadata) = hash_linked_file_meta(&input.path, metadata)?;
+    let (digest, metadata) = hash_linked_file(&input.path, metadata)?;
     if digest != input.digest {
         return Err(changed());
     }
-    let state = metadata.inode_state();
-    let ctime = metadata.ctime;
-    if metadata.settled(start, false) {
+    let state = inode_state(&metadata);
+    let ctime = (metadata.ctime(), metadata.ctime_nsec());
+    if settled(&metadata, start, false) {
         remember_tree_file(
             &input.path,
             VerifiedTreeFile {
@@ -6749,6 +6504,23 @@ fn local_clock_device(device: u64, path: &Path) -> bool {
     local
 }
 
+/// Whether `metadata`'s modification time is at least the racy margin
+/// (crate::digest_memo::RACY_MARGIN) older than `start` (not in the
+/// future): any write from `start` on stamps a later one, at every
+/// timestamp granularity up to the margin.
+fn modified_before_margin(metadata: &fs::Metadata, start: SystemTime) -> bool {
+    u64::try_from(metadata.mtime())
+        .ok()
+        .and_then(|seconds| {
+            SystemTime::UNIX_EPOCH.checked_add(Duration::new(
+                seconds,
+                u32::try_from(metadata.mtime_nsec().clamp(0, 999_999_999)).unwrap_or(0),
+            ))
+        })
+        .and_then(|time| time.checked_add(crate::digest_memo::RACY_MARGIN))
+        .is_some_and(|time| time <= start)
+}
+
 /// Stage `input`, a file outside the cache ([`live_source`]), as genuine's
 /// sandboxes and execroot symlink forest present a source: an absolute
 /// symlink to the live file, so the process sees the source's own mode,
@@ -6788,15 +6560,15 @@ fn stage_live_link(
     let Ok((metadata, directory)) = tree_file_metadata(&input.path) else {
         return Ok(false);
     };
-    if !metadata.is_file
-        || metadata.size != input.size
-        || metadata.mode != input.mode
-        || !metadata.modified_before_margin(start)
-        || !local_clock_device(metadata.device, &input.path)
+    if !metadata.is_file()
+        || metadata.size() != input.size
+        || metadata.permissions().mode() & 0o7777 != input.mode
+        || !modified_before_margin(&metadata, start)
+        || !local_clock_device(metadata.dev(), &input.path)
     {
         return Ok(false);
     }
-    let Ok((digest, metadata)) = hash_linked_file_meta(&input.path, metadata) else {
+    let Ok((digest, metadata)) = hash_linked_file(&input.path, metadata) else {
         return Ok(false);
     };
     if digest != input.digest {
@@ -6818,9 +6590,9 @@ fn stage_live_link(
     staged.push(StagedFile {
         destination: destination.to_path_buf(),
         blob: input.path.clone(),
-        state: metadata.inode_state(),
+        state: inode_state(&metadata),
         tree_link: Some(input.digest),
-        ctime: metadata.ctime,
+        ctime: (metadata.ctime(), metadata.ctime_nsec()),
         tree_directory: directory,
         live: true,
     });
@@ -11419,9 +11191,9 @@ mod tests {
             vec![StagedFile {
                 destination: PathBuf::from("external/r/f.h"),
                 blob: file.clone(),
-                state: metadata.inode_state(),
+                state: inode_state(&metadata),
                 tree_link: Some(digest(b"keyed\n")),
-                ctime: metadata.ctime,
+                ctime: (metadata.ctime(), metadata.ctime_nsec()),
                 tree_directory: directory,
                 live: false,
             }]
