@@ -1763,7 +1763,13 @@ mod values {
                     });
                 }
                 if repository == package.repository && pkg == package.package {
+                    // The same memo entry as native attributes fill
+                    // (native_rules.rs): an unparsable text is `Invalid`
+                    // there; here it takes the uncached path below.
                     let converted = crate::label::converted_label(&package, text, || {
+                        if let Err(error) = crate::bazel_label::Parts::parse(text) {
+                            return crate::label::ConvertedLabel::Invalid(error.to_string());
+                        }
                         let bound = match repositories.resolution_size_bound(text, repository, pkg)
                         {
                             Ok(bound) => bound,
@@ -1776,10 +1782,10 @@ mod values {
                                 .map(|label| label.to_string()),
                         )
                     });
-                    return match converted {
-                        crate::label::ConvertedLabel::Invalid(error)
-                        | crate::label::ConvertedLabel::Unbounded(error) => {
-                            Err(anyhow::Error::msg(error))
+                    match converted {
+                        crate::label::ConvertedLabel::Invalid(_) => {}
+                        crate::label::ConvertedLabel::Unbounded(error) => {
+                            return Err(anyhow::Error::msg(error));
                         }
                         crate::label::ConvertedLabel::Bound(bytes, resolved) => {
                             budget
@@ -1787,10 +1793,10 @@ mod values {
                                 .bytes(bytes)
                                 .map_err(anyhow::Error::msg)?;
                             let canonical = resolved.map_err(anyhow::Error::msg)?;
-                            crate::label::Label::parse_canonical_memo(&canonical)
-                                .map_err(anyhow::Error::msg)
+                            return crate::label::Label::parse_canonical_memo(&canonical)
+                                .map_err(anyhow::Error::msg);
                         }
-                    };
+                    }
                 }
                 let bytes = repositories
                     .resolution_size_bound(text, repository, pkg)

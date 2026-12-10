@@ -538,8 +538,9 @@ fn replay_one(
 }
 
 /// Replay `records` against a repository set pinned to `tables` (one thread
-/// per definition, its records in recorded order). Never prints; every
-/// failure is a mismatch of its record.
+/// per definition; a definition's records run on up to 8 threads, and the
+/// report lists them in recorded order). Never prints; every failure is a
+/// mismatch of its record.
 pub fn replay(tables: PinnedTables, context: &CaptureContext, records: &[ReplayRecord]) -> Report {
     replay_until(tables, context, records, &AtomicBool::new(false))
 }

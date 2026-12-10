@@ -1066,7 +1066,9 @@ impl Extraction<'_> {
             match fs::symlink_metadata(&current) {
                 Ok(metadata) => {
                     if !metadata.is_dir() {
-                        return Err(format!("archive path {current:?} is not a real directory"));
+                        return Err(format!(
+                            "archive directory conflict or symlink: {current:?}"
+                        ));
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
