@@ -417,7 +417,10 @@ If that fails it collects **concurrently** when it can prove every user of
 the cache takes part in the protocol: it keeps the lock shared, takes
 `gc/collector` exclusively (one concurrent collector at a time), and removes
 in batches of at most 50 ms, each under `gc/admission` held exclusively (a
-command starting meanwhile waits that long before it registers), after
+command starting meanwhile waits that long before it registers; between
+two batches the collector pauses 20 ms — registrants poll every 10 ms —
+so a command waits at most about a batch, not the whole removal time, for
+at most a third of the throughput), after
 
 * listing the live commands: an action or test result goes only when its
   mark is older than `min(start − resolution)` of the live commands other
@@ -618,44 +621,67 @@ RSS. Two causes:
 The scan first lists every category and stats every anchor (last use,
 inode, mtime: what every decision but the budget needs), taking sizes
 from the index. Then the unsized entries are sized **least recently used
-first** — the budget's candidates come first — for at most 1 s of their
-own in an automatic collection (all of them in `gc`). What was sized is
-recorded in the index at every run, finished or not, so each run adds a
-second's worth.
+first** (then by kind and name: the same order as the budget's walks, the
+same frontier from run to run) — the budget's candidates come first — for
+1 s of their own in an automatic collection (all of them in `gc`). An entry
+whose sizing started is sized whole, however long its walk takes (else one
+larger than a second's walk would never be sized, sizing would never end
+and every command would scan); so is a mutable slot (a direct tree whose
+slot the time left unsized counts as unsized). What was sized is recorded
+in the index at every run, finished or not.
 
 ### Removal before sizing is complete
 
 While some entries are unsized, the collection decides on the sizes it
-knows: an unsized entry counts 0 in the total and is never removed by the
-budget or the ceiling (it may go by age, which needs no size). Let `K` be
-the known total and `T ≥ K` the true one.
+knows. Unsized entries count 0 in the known total `K` (blobs and
+downloads are always sized: their size is their stat).
 
-* **The budget is an upper bound.** The automatic budget (10 % of free
-  space plus the cache) is computed with the file system's used space
-  (`f_blocks − f_bfree`, which contains the cache) instead of `K`, so it is
-  at least the budget the complete collection would use (`B_up ≥ B`); the
-  ceiling is `2 B_up ≥ 2 B`. An explicit `max_size` is exact.
-* **Soft pass** when `K > B_up`, **ceiling** when what is known to remain
-  after the soft pass exceeds `2 B_up`: the same least-recently-used walks,
-  protections and windows as before, over sized entries only, until the
-  known remainder is at most `B_up`.
-* **Never more than a complete collection.** Both walks remove a prefix,
-  in least-recently-used order `L`, of the candidates. The complete
-  collection removes the shortest prefix `P` of `L` whose size reaches its
-  excess `E = T − B`; the partial one stops at the shortest prefix whose
-  *sized* part reaches `E_k = K − B_up`. With `U = T − K` the unsized
-  total: `sized(P) ≥ size(P) − U ≥ E − U ≥ K − B ≥ E_k`, so the partial
-  prefix is no longer than `P`, and what it removes (its sized part) is a
-  subset of what the complete collection removes. The ceiling's condition
-  is sound for the same reason (`K > 2 B_up` implies `T > 2 B`).
-* **Converges.** Each run sizes the least recently used unsized entries
-  for a second, and removes known excess; the known part of the excess
-  grows until sizing is complete, and then the collection is the
-  complete one.
-* **Pressure** (`gc/pressure`) is set when the known remainder after the
-  soft pass exceeds the budget (then the true one does); it is cleared only
-  by a complete collection. The stamp's `total` is the known remainder
-  while sizing is unfinished (a lower bound).
+* **The budget while sizing** is an explicit `max_size` as given; the
+  automatic one is its cap, 64 GiB, which no automatic budget exceeds
+  (`B_up ≥ B`). The file system's used space (an earlier draft) is no
+  upper bound of the cache under compression, reflinks or stores mounted
+  from other file systems, nor when `statvfs` fails. On a disk with less
+  than 640 GiB free plus cache this only delays the smaller budget until
+  sizing is complete.
+* **The walks follow the complete order.** The soft pass and the ceiling
+  walk their candidates in the complete collection's order `L` (least
+  recently used, kind, name), unsized ones included, and **stop at the
+  first unsized candidate** (a *cut*): what a walk removes is a prefix of
+  `L` made of sized entries. Removing an entry frees its size and the CAS
+  halves of its outputs (`linked`), both known for a sized entry.
+* **Never more than a complete collection (soft pass).** Before the walk
+  the known remainder `R_k` (`K` minus what the age limits took) is at most
+  the true one `R` — provided no unsized action or test went by age: their
+  outputs' CAS halves are among the known sizes (blobs), and the complete
+  collection would subtract them; if one did, the run is not *exact*
+  (below). Along the common prefix both subtract the same known amounts, so
+  `R_k ≤ R` at every step. Whenever the partial walk takes a candidate, its
+  `R_k > B_up ≥ B`, so `R > B` and the complete walk takes it too: the
+  partial prefix is no longer than the complete one.
+* **The ceiling and pressure need an exact run**: no cut in the soft pass
+  and no unsized action or test taken by age. Then the soft pass ended
+  either at `R_k ≤ B_up` or after every outside-window candidate (all
+  sized, all taken by the complete walk too, since `R ≥ R_k > B` until
+  then), so `R ≥ R_k`; the ceiling's condition `R_k > 2 B_up` implies
+  `R > 2 B` — the complete collection applies it too — and its walk,
+  stopping at its first unsized candidate, removes a prefix of the
+  complete ceiling walk by the same argument. Pressure (`R_k > B_up`
+  after the soft pass) is set only on an exact run and cleared only by a
+  complete one; the blobs a removal unlinked are judged by the budget only
+  on an exact run (by age always).
+* **A cut ceiling walk goes on.** When the ceiling applied and its walk was
+  cut, the stamp says `trimming`: the next run, sizing further, continues
+  down to the budget even if the known remainder is below the ceiling
+  then.
+* **Converges.** Sizing runs in the walks' order, so each run moves the
+  frontier (the first unsized candidate) by a second's worth of sizing,
+  and the walks remove up to it. An index written by an earlier version
+  (sized in listing order, its entries scattered over `L`, some hit since
+  and now the newest) does not matter: a walk never passes an unsized
+  entry, so a recently used sized entry is reached only after everything
+  older is sized and, where needed, removed.
+* The stamp's `total` is the known remainder while sizing is unfinished
+  (a lower bound).
 
 ### Bounding the whole run
 
