@@ -49,6 +49,9 @@ const AUTOMATIC_REMOVAL_MAX: Duration = Duration::from_secs(5);
 /// A concurrent collection removes in batches of at most this long, each
 /// under the admission lock (a command starting meanwhile waits).
 const BATCH: Duration = Duration::from_millis(50);
+/// The pause between two batches ([`BATCH`]): commands waiting to register
+/// get the admission lock.
+const BATCH_GAP: Duration = Duration::from_millis(20);
 /// `O_NOATIME`: the collector's reads never make an entry look used.
 const NOATIME: i32 = 0o1_000_000;
 
@@ -95,6 +98,10 @@ pub struct Report {
     /// Sizing is unfinished: (entries sized, entries to size: actions,
     /// tests and trees). The budget applied to the known sizes.
     pub sizing: Option<(u64, u64)>,
+    /// The budget's walk stopped at an unsized entry, or an unsized action
+    /// or test went by age: the known remainder is no bound of the true
+    /// one, so neither the ceiling nor pressure was decided on it.
+    pub cut: bool,
     /// Entries left because an earlier binary held their lock.
     pub busy: u64,
     /// Whether the trash was emptied.
@@ -959,6 +966,10 @@ fn scan(context: &Context<'_>) -> Scan {
                     linked: record.linked,
                 });
             (Some(record.size), record.refs.clone(), record.linked)
+        } else if *kind == Kind::Tree(TreeKind::Direct) {
+            // Unsized, but what it names is known now: a kept tree keeps the
+            // trees its bytes name, sized or not.
+            (None, manifest_refs(&context.anchor_path(*kind, name)), 0)
         } else {
             (None, Vec::new(), 0)
         };
@@ -1052,7 +1063,9 @@ fn scan(context: &Context<'_>) -> Scan {
     let mut pending_sizes: Vec<usize> = (0..items.len())
         .filter(|&index| items[index].size.is_none())
         .collect();
-    pending_sizes.sort_by_key(|&index| (items[index].last_use, items[index].kind));
+    // The order of the removal walks (with the name last: the same frontier
+    // from run to run).
+    pending_sizes.sort_by(|&a, &b| lru_key(&items[a]).cmp(&lru_key(&items[b])));
     if let Some(limit) = context.sizing_limit {
         pending_sizes.truncate(limit);
     }
@@ -1063,7 +1076,9 @@ fn scan(context: &Context<'_>) -> Scan {
         }
         let item = &items[index];
         let directory = context.entry_directory(item.kind, &item.name);
-        let Some((size, linked)) = disk_usage(&directory, deadline) else {
+        // An entry started is sized whole: one whose walk takes longer than
+        // the sizing time would otherwise never be sized.
+        let Some((size, linked)) = disk_usage(&directory, None) else {
             return;
         };
         let size = size + item.manifest_share;
@@ -1208,6 +1223,9 @@ fn scan(context: &Context<'_>) -> Scan {
     }
     let mut links: HashMap<String, Vec<String>> = HashMap::new();
     let mut mutable: HashMap<String, Vec<(String, PathBuf, u64)>> = HashMap::new();
+    // Direct trees with a mutable slot the sizing time left unsized: the
+    // tree counts as unsized (its unit's size is unknown).
+    let mut unsized_slots: HashSet<String> = HashSet::new();
     for (name, file_type) in list(&slots) {
         let path = slots.join(&name);
         let Some(file_type) = file_type else {
@@ -1274,9 +1292,12 @@ fn scan(context: &Context<'_>) -> Scan {
                                 None if deadline
                                     .is_some_and(|deadline| Instant::now() > deadline) =>
                                 {
+                                    // Its tree counts as unsized (below).
+                                    unsized_slots.insert(identity.clone());
                                     None
                                 }
-                                None => disk_size(&path, deadline),
+                                // Started: sized whole.
+                                None => disk_size(&path, None),
                             }?;
                             index.push(IndexRecord {
                                 code: CODE_SLOT,
@@ -1401,6 +1422,11 @@ fn scan(context: &Context<'_>) -> Scan {
     // A state directory without a record (written by binaries before the
     // collector, or an explicit output base nobody recorded) is never
     // removed: only a recorded workspace that is gone makes a state garbage.
+    for item in &mut items {
+        if item.kind == Kind::Tree(TreeKind::Direct) && unsized_slots.contains(&item.name) {
+            item.size = None;
+        }
+    }
     phases.push(("scan the rest", lap.elapsed()));
     Scan {
         items,
@@ -1651,6 +1677,13 @@ fn step() {
     }
 }
 
+/// The order of sizing and of the budget's walks: least recently used
+/// first, then by kind and name (a total order: the same frontier from run
+/// to run).
+fn lru_key(item: &Item) -> (i64, Kind, &str) {
+    (item.last_use, item.kind, item.name.as_str())
+}
+
 /// The test hook `BAZEL_RS_CACHE_GC_SIZING_LIMIT=<n>`: an automatic
 /// collection sizes at most `n` new entries.
 fn sizing_limit() -> Option<usize> {
@@ -1828,26 +1861,16 @@ fn collect_at(
     let budget = match policy.budget {
         Budget::Off => None,
         Budget::Bytes(bytes) => Some(bytes),
+        // While sizing is unfinished the cache's size is unknown: the cap,
+        // which no automatic budget exceeds (docs/CACHE_GC.md, "Huge
+        // caches"; the file system's used space is no bound under
+        // compression, reflinks or stores on other file systems).
+        Budget::Auto if !sized => Some(super::BUDGET_CAP),
         Budget::Auto => {
-            let stat = rustix::fs::statvfs(cache).ok();
-            let available = stat
-                .as_ref()
-                .map_or(0, |stat| stat.f_bavail.saturating_mul(stat.f_frsize));
-            // While sizing is unfinished the cache's size is unknown: the
-            // file system's used space contains it, so the budget is at
-            // least the one a complete collection computes (docs/CACHE_GC.md,
-            // "Huge caches").
-            let size = if sized {
-                total
-            } else {
-                stat.as_ref().map_or(total, |stat| {
-                    stat.f_blocks
-                        .saturating_sub(stat.f_bfree)
-                        .saturating_mul(stat.f_frsize)
-                        .max(total)
-                })
-            };
-            Some(super::automatic_budget(available, size))
+            let available = rustix::fs::statvfs(cache)
+                .map(|stat| stat.f_bavail.saturating_mul(stat.f_frsize))
+                .unwrap_or(0);
+            Some(super::automatic_budget(available, total))
         }
     };
     // Unfinished sizing: the budget and the ceiling apply to the sizes known
@@ -1879,52 +1902,86 @@ fn collect_at(
     // and sources of what was just built breaks the programs and tools
     // that use them through `bazel-bin` and `external/` links, and they
     // are few.
+    // The candidates in the complete collection's order, unsized ones
+    // included: a walk stops at the first unsized candidate (`cut`), so
+    // that what it removes is a prefix of that order (docs/CACHE_GC.md,
+    // "Huge caches").
     let lru = |victims: &[bool], within_window: bool| -> Vec<usize> {
         let mut order: Vec<usize> = (0..items.len())
             .filter(|&index| {
                 let item = &items[index];
                 !victims[index]
-                    && item.size.is_some()
                     && (item.last_use < recent_cutoff
                         || (within_window && !matches!(item.kind, Kind::Tree(_))))
                     && removable(item)
             })
             .collect();
-        order.sort_by_key(|&index| (items[index].last_use, items[index].kind));
+        order.sort_by(|&a, &b| lru_key(&items[a]).cmp(&lru_key(&items[b])));
         order
+    };
+    // The known remainder is at most the true one only when no unsized
+    // entry went by age (an action's or test's unsized outputs have CAS
+    // halves among the known sizes, which the complete collection would
+    // free with it).
+    let mut exact = !items.iter().zip(&victims).any(|(item, victim)| {
+        *victim && item.size.is_none() && matches!(item.kind, Kind::Action | Kind::Test)
+    });
+    let walk = |victims: &mut Vec<bool>,
+                remaining: &mut u64,
+                linked_removed: &mut u64,
+                budget: u64,
+                within_window: bool|
+     -> bool {
+        for index in lru(victims, within_window) {
+            if *remaining <= budget {
+                break;
+            }
+            if items[index].size.is_none() {
+                return true;
+            }
+            victims[index] = true;
+            *remaining = remaining.saturating_sub(freeable(&items[index]));
+            *linked_removed += items[index].linked;
+        }
+        false
     };
     if let Some(budget) = report.budget
         && remaining > budget
+        && walk(
+            &mut victims,
+            &mut remaining,
+            &mut linked_removed,
+            budget,
+            false,
+        )
     {
-        for index in lru(&victims, false) {
-            if remaining <= budget {
-                break;
-            }
-            victims[index] = true;
-            remaining = remaining.saturating_sub(freeable(&items[index]));
-            linked_removed += items[index].linked;
-        }
+        exact = false;
     }
+    report.cut = !exact;
     // The window holds more than the budget: commands mark at command
-    // resolution until a soft pass reaches the budget again.
-    let pressure = report.budget.is_some_and(|budget| remaining > budget);
+    // resolution until a soft pass reaches the budget again (known only
+    // when exact; cleared only by a complete collection).
+    let pressure = exact && report.budget.is_some_and(|budget| remaining > budget);
     // The hard ceiling: least recently used first within the window too,
-    // down to the budget, never what a live command may be using. A trim
-    // the last collection's time cut short goes on down to the budget.
+    // down to the budget, never what a live command may be using; only
+    // after an exact soft pass (then the complete collection is above the
+    // ceiling too). A trim the last collection's time or sizing cut short
+    // goes on down to the budget.
     let trimming = super::read_stamp(cache).is_some_and(|stamp| stamp.trimming);
-    if let (Some(budget), Some(ceiling)) = (report.budget, report.ceiling)
+    let mut ceiling_cut = false;
+    if exact
+        && let (Some(budget), Some(ceiling)) = (report.budget, report.ceiling)
         && (remaining > ceiling || (trimming && remaining > budget))
     {
         report.over_ceiling = true;
         report.trim_continued = remaining <= ceiling;
-        for index in lru(&victims, true) {
-            if remaining <= budget {
-                break;
-            }
-            victims[index] = true;
-            remaining = remaining.saturating_sub(freeable(&items[index]));
-            linked_removed += items[index].linked;
-        }
+        ceiling_cut = walk(
+            &mut victims,
+            &mut remaining,
+            &mut linked_removed,
+            budget,
+            true,
+        );
     }
     // Kept direct trees keep the trees their bytes name.
     let by_name: HashMap<(Kind, &str), usize> = items
@@ -2088,6 +2145,13 @@ fn collect_at(
             position += 1;
         }
         drop(admission);
+        // Commands registering poll the admission lock every 10 ms: a gap of
+        // twice that between batches lets each in within one batch (50 ms)
+        // instead of the whole removal time, for a third of the throughput
+        // at most.
+        if position < order.len() {
+            std::thread::sleep(BATCH_GAP);
+        }
     }
     for item in order[position..].iter().map(|&index| &items[index]) {
         kept += unit_size(item).unwrap_or(0);
@@ -2161,7 +2225,8 @@ fn collect_at(
                 &orphans,
                 Unlinked {
                     remaining,
-                    budget: report.budget,
+                    // The known remainder decides only when exact.
+                    budget: report.budget.filter(|_| exact),
                     recent_cutoff,
                     age_cutoff: age_cutoff(Kind::Blob),
                     ceiling: report.over_ceiling,
@@ -2197,7 +2262,7 @@ fn collect_at(
             !sized || !emptied || report.stopped.is_some(),
             remaining,
             report.budget,
-            report.over_ceiling && report.stopped.is_some(),
+            report.over_ceiling && (report.stopped.is_some() || ceiling_cut),
         );
         lap(&mut report, "trash after");
     } else {
