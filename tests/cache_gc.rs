@@ -776,9 +776,10 @@ fn a_symlink_output_never_links_a_producer_entry_the_build_did_not_check() {
 
 /// A cache whose sizing is unfinished (here an automatic collection sizes
 /// at most two new entries: the test hook `BAZEL_RS_CACHE_GC_SIZING_LIMIT`)
-/// and already over the hard ceiling by the sizes it knows: the first
-/// automatic collection removes the least recently used of what it sized —
-/// never an unsized entry — and says how far sizing is.
+/// and already over its budget by the sizes it knows: the first automatic
+/// collection removes the least recently used of what it sized — never an
+/// unsized entry, nothing after the first unsized one — and says how far
+/// sizing is.
 #[test]
 fn removal_starts_before_sizing_is_complete() {
     let fixture = Fixture::new();
@@ -832,7 +833,12 @@ fn removal_starts_before_sizing_is_complete() {
         "{stderr}"
     );
     assert!(stderr.contains(" (sizing: 2 of "), "{stderr}");
-    assert!(stderr.contains("over the hard ceiling of 2 B)"), "{stderr}");
+    // Unused for three days: the soft pass takes them (and stops at the
+    // first unsized entry: no ceiling after it).
+    assert!(
+        stderr.contains(" entries sized so far; budget 1 B)"),
+        "{stderr}"
+    );
     // The two sized (least recently used) went; //:a (used now) stays. (The
     // build added an entry of its own: the volatile status's.)
     let left = before.iter().filter(|entry| entry.exists()).count();
