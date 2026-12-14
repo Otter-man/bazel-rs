@@ -41,8 +41,11 @@ const AUTOMATIC_SIZING: Duration = Duration::from_secs(1);
 /// before removing, all of it after).
 const AUTOMATIC_TRASH: Duration = Duration::from_secs(1);
 /// Automatic collections remove for at most this long (what is left waits
-/// for the next command).
+/// for the next command) — or, after a scan that took longer, as long as
+/// the scan took, up to [`AUTOMATIC_REMOVAL_MAX`]: the overhead per
+/// removed entry stays bounded on a huge cache.
 const AUTOMATIC_REMOVAL: Duration = Duration::from_secs(1);
+const AUTOMATIC_REMOVAL_MAX: Duration = Duration::from_secs(5);
 /// A concurrent collection removes in batches of at most this long, each
 /// under the admission lock (a command starting meanwhile waits).
 const BATCH: Duration = Duration::from_millis(50);
@@ -89,6 +92,9 @@ pub struct Report {
     /// Sizing is unfinished and what it measured so far already exceeds
     /// this budget (the automatic line says so).
     pub sizing_over: Option<u64>,
+    /// Sizing is unfinished: (entries sized, entries to size: actions,
+    /// tests and trees). The budget applied to the known sizes.
+    pub sizing: Option<(u64, u64)>,
     /// Entries left because an earlier binary held their lock.
     pub busy: u64,
     /// Whether the trash was emptied.
@@ -154,10 +160,13 @@ impl Report {
     pub fn automatic_line(&self) -> Option<String> {
         if let Some(budget) = self.sizing_over
             && self.deleted_entries == 0
+            && !self.over_ceiling
+            && self.stopped.is_none()
         {
+            let (done, all) = self.sizing.unwrap_or_default();
             return Some(format!(
-                "sizing the cache: {} measured so far, over the budget of {}; \
-                 removal starts once every entry is sized (the next command continues)",
+                "sizing the cache: {} measured so far ({done} of {all} entries sized), \
+                 over the budget of {} (the next command continues)",
                 super::display_bytes(self.total_bytes),
                 super::display_bytes(budget)
             ));
@@ -166,6 +175,9 @@ impl Report {
             return None;
         }
         let mut detail = Vec::new();
+        if let Some((done, all)) = self.sizing {
+            detail.push(format!("sizing: {done} of {all} entries sized so far"));
+        }
         if let Some(budget) = self.budget {
             detail.push(format!("budget {}", super::display_bytes(budget)));
         }
@@ -184,7 +196,20 @@ impl Report {
         }
         let mut line = self.summary();
         if !detail.is_empty() {
-            line.push_str(&format!(" ({})", detail.join(", ")));
+            // `(sizing: …; budget …, over …)`
+            let (sizing, rest): (Vec<&String>, Vec<&String>) =
+                detail.iter().partition(|part| part.starts_with("sizing: "));
+            let rest = rest
+                .iter()
+                .map(|part| part.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let parts: Vec<String> = sizing
+                .into_iter()
+                .cloned()
+                .chain((!rest.is_empty()).then_some(rest))
+                .collect();
+            line.push_str(&format!(" ({})", parts.join("; ")));
         }
         match self.concurrent {
             Some(1) => line.push_str("; while 1 other command used the cache"),
@@ -258,25 +283,87 @@ const CODE_SLOT: u8 = 8;
 
 /// A file whose state stands for an entry's: the entry is removed only when
 /// it still shows the state the scan saw.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Its path is derived from the entry's kind and name
+/// ([`Context::anchor_path`]): a million entries keep no paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Anchor {
-    path: PathBuf,
     ino: u64,
     mtime: i64,
 }
 
 impl Anchor {
-    fn of(path: PathBuf, metadata: &fs::Metadata) -> Self {
+    fn of(metadata: &Meta) -> Self {
         Self {
-            path,
-            ino: metadata.ino(),
-            mtime: mtime_ns(metadata),
+            ino: metadata.ino,
+            mtime: metadata.mtime_ns,
         }
     }
 
-    fn unchanged(&self) -> bool {
-        fs::symlink_metadata(&self.path)
+    fn unchanged(&self, path: &Path) -> bool {
+        fs::symlink_metadata(path)
             .is_ok_and(|metadata| metadata.ino() == self.ino && mtime_ns(&metadata) == self.mtime)
+    }
+}
+
+/// What the scan needs of an `lstat`, taken relative to a directory's
+/// descriptor (one path component per lookup: absolute lookups serialize
+/// on overlay file systems, crate::dir_stamps).
+#[derive(Clone, Copy, Debug)]
+struct Meta {
+    dev: u64,
+    ino: u64,
+    nlink: u64,
+    file: bool,
+    /// Bytes of its blocks.
+    bytes: u64,
+    atime: i64,
+    mtime: i64,
+    mtime_ns: i64,
+    ctime: i64,
+    ctime_ns: i64,
+}
+
+impl Meta {
+    #[cfg_attr(not(target_os = "linux"), allow(clippy::useless_conversion))]
+    fn of(stat: &rustix::fs::Stat) -> Self {
+        let ns = |secs: i64, nanos: i64| secs.saturating_mul(1_000_000_000).saturating_add(nanos);
+        let mtime = i64::from(stat.st_mtime);
+        let ctime = i64::from(stat.st_ctime);
+        Self {
+            dev: crate::platform::stat_dev(stat),
+            ino: u64::from(stat.st_ino),
+            nlink: u64::from(stat.st_nlink),
+            file: rustix::fs::FileType::from_raw_mode(stat.st_mode.into())
+                == rustix::fs::FileType::RegularFile,
+            bytes: u64::try_from(stat.st_blocks)
+                .unwrap_or(0)
+                .saturating_mul(512),
+            atime: i64::from(stat.st_atime),
+            mtime,
+            mtime_ns: ns(mtime, i64::try_from(stat.st_mtime_nsec).unwrap_or(0)),
+            ctime,
+            ctime_ns: ns(ctime, i64::try_from(stat.st_ctime_nsec).unwrap_or(0)),
+        }
+    }
+
+    /// `name` (relative) below the directory open as `directory`.
+    fn at(directory: &File, name: &str) -> std::io::Result<Self> {
+        rustix::fs::statat(directory, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+            .map(|stat| Self::of(&stat))
+            .map_err(Into::into)
+    }
+
+    fn last_use(&self) -> i64 {
+        self.atime.max(self.mtime)
+    }
+
+    /// One link's share of its blocks ([`share`]).
+    fn share(&self) -> u64 {
+        if self.file {
+            self.bytes / self.nlink.max(1)
+        } else {
+            self.bytes
+        }
     }
 }
 
@@ -305,6 +392,9 @@ struct Item {
     /// Entries: what removing them frees besides their size (the CAS
     /// links of their outputs, [`disk_usage`]).
     linked: u64,
+    /// Registry and builtin trees: their manifest's share (beside the tree,
+    /// part of its size once sized).
+    manifest_share: u64,
 }
 
 /// Something removed whatever the policy: an abandoned temporary, a dangling
@@ -590,6 +680,8 @@ struct Scan {
     /// Direct tree identity -> (canonical name, marker, slot size).
     mutable: HashMap<String, Vec<(String, PathBuf, u64)>>,
     index: Vec<IndexRecord>,
+    /// Wall time by part of the scan.
+    phases: Vec<(&'static str, Duration)>,
 }
 
 struct Context<'a> {
@@ -598,10 +690,36 @@ struct Context<'a> {
     now: i64,
     stale: i64,
     index: Index,
-    deadline: Option<Instant>,
+    /// How long new entries are sized (None: all of them), from when the
+    /// sizing starts (after every entry was listed and stat'ed).
+    sizing: Option<Duration>,
+    /// At most this many new entries are sized (the test hook
+    /// `BAZEL_RS_CACHE_GC_SIZING_LIMIT`).
+    sizing_limit: Option<usize>,
 }
 
 impl Context<'_> {
+    /// The directory of an entry (what its size is the size of).
+    fn entry_directory(&self, kind: Kind, name: &str) -> PathBuf {
+        match kind {
+            Kind::Action => self.cache.join("actions").join(name),
+            Kind::Test => self.cache.join("tests").join(name),
+            Kind::Download => self.store.join("downloads").join(name),
+            Kind::Tree(tree) => self.store.join(tree.trees()).join(name),
+            Kind::Blob => self.cache.join("cas").join(name),
+        }
+    }
+
+    /// The file whose state stands for an entry's ([`Anchor`]).
+    fn anchor_path(&self, kind: Kind, name: &str) -> PathBuf {
+        match kind {
+            Kind::Action => self.cache.join("actions").join(name).join("manifest.json"),
+            Kind::Test => self.cache.join("tests").join(name).join("status.json"),
+            Kind::Tree(tree) => self.store.join(tree.manifest(name)),
+            Kind::Download | Kind::Blob => self.entry_directory(kind, name),
+        }
+    }
+
     fn stale(&self, metadata: &fs::Metadata) -> bool {
         metadata.mtime().max(metadata.ctime()) < self.stale
     }
@@ -641,7 +759,10 @@ fn scan(context: &Context<'_>) -> Scan {
     let cache = context.cache;
     let store = &context.store;
     let mut sweeps = Vec::new();
-    let mut entries: Vec<(Kind, String, PathBuf, PathBuf)> = Vec::new();
+    let started = Instant::now();
+    let mut phases = Vec::new();
+    // (kind, name): paths are derived when needed.
+    let mut entries: Vec<(Kind, String)> = Vec::new();
     // Action entries: `actions/<key>`, last used when its manifest was.
     let actions = cache.join("actions");
     for (name, _) in list(&actions) {
@@ -649,9 +770,7 @@ fn scan(context: &Context<'_>) -> Scan {
             continue;
         }
         if hex64(&name) {
-            let directory = actions.join(&name);
-            let anchor = directory.join("manifest.json");
-            entries.push((Kind::Action, name, directory, anchor));
+            entries.push((Kind::Action, name));
         }
     }
     context.temporaries(&actions, "temporaries", dotted, &mut sweeps);
@@ -659,9 +778,7 @@ fn scan(context: &Context<'_>) -> Scan {
     let tests = cache.join("tests");
     for (name, _) in list(&tests) {
         if hex64(&name) {
-            let directory = tests.join(&name);
-            let anchor = directory.join("status.json");
-            entries.push((Kind::Test, name, directory, anchor));
+            entries.push((Kind::Test, name));
         }
     }
     context.temporaries(&tests, "temporaries", dotted, &mut sweeps);
@@ -681,13 +798,7 @@ fn scan(context: &Context<'_>) -> Scan {
         let directory = downloads.join(&algorithm);
         for (name, _) in list(&directory) {
             if !dotted(&name) {
-                let path = directory.join(&name);
-                entries.push((
-                    Kind::Download,
-                    format!("{algorithm}/{name}"),
-                    path.clone(),
-                    path,
-                ));
+                entries.push((Kind::Download, format!("{algorithm}/{name}")));
             }
         }
         context.temporaries(&directory, "temporaries", dotted, &mut sweeps);
@@ -702,9 +813,7 @@ fn scan(context: &Context<'_>) -> Scan {
             .map(|(name, _)| name.as_str())
             .collect();
         for id in &ids {
-            let directory = trees.join(id);
-            let anchor = store.join(kind.manifest(id));
-            entries.push((Kind::Tree(kind), (*id).to_owned(), directory, anchor));
+            entries.push((Kind::Tree(kind), (*id).to_owned()));
         }
         context.temporaries(&trees, "temporaries", dotted, &mut sweeps);
         // Sibling names (docs/REPOSITORY_SIBLING_NAMES.md): links by
@@ -759,26 +868,58 @@ fn scan(context: &Context<'_>) -> Scan {
             context.temporaries(&manifests, "temporaries", dotted, &mut sweeps);
         }
     }
-    // Stat every entry (in parallel): its anchor's times and its size.
-    let deadline = context.deadline;
+    phases.push(("list", started.elapsed()));
+    let mut lap = Instant::now();
+    // Stat every entry's anchor (in parallel, relative to its directory's
+    // descriptor where there is one): its last use and state; its size
+    // from the index. New entries are sized below.
+    let open = |path: PathBuf| File::open(path).ok();
+    let directories = (
+        open(cache.join("actions")),
+        open(cache.join("tests")),
+        open(store.join("downloads")),
+    );
+    let stat_anchor = |kind: Kind, name: &str| -> std::io::Result<Meta> {
+        let relative = match kind {
+            Kind::Action => directories
+                .0
+                .as_ref()
+                .map(|directory| (directory, format!("{name}/manifest.json"))),
+            Kind::Test => directories
+                .1
+                .as_ref()
+                .map(|directory| (directory, format!("{name}/status.json"))),
+            Kind::Download => directories
+                .2
+                .as_ref()
+                .map(|directory| (directory, name.to_owned())),
+            _ => None,
+        };
+        match relative {
+            Some((directory, relative)) => Meta::at(directory, &relative),
+            None => rustix::fs::lstat(context.anchor_path(kind, name))
+                .map(|stat| Meta::of(&stat))
+                .map_err(Into::into),
+        }
+    };
     let items = Mutex::new(Vec::with_capacity(entries.len()));
     let orphans = Mutex::new(Vec::new());
     let index_records = Mutex::new(Vec::new());
-    super::parallel(&entries, 16, |(kind, name, directory, anchor)| {
-        let anchored = fs::symlink_metadata(anchor);
-        let anchor_metadata = match (*kind, anchored) {
+    super::parallel(&entries, 16, |(kind, name)| {
+        let anchor_metadata = match (*kind, stat_anchor(*kind, name)) {
             (_, Ok(metadata)) => metadata,
             (Kind::Tree(_) | Kind::Action | Kind::Test, Err(error))
                 if error.kind() == ErrorKind::NotFound =>
             {
                 // An entry without its manifest or status is never
                 // trusted: an orphan once it is old.
-                if fs::symlink_metadata(directory).is_ok_and(|metadata| context.stale(&metadata)) {
+                let directory = context.entry_directory(*kind, name);
+                if fs::symlink_metadata(&directory).is_ok_and(|metadata| context.stale(&metadata)) {
                     orphans
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push(Sweep {
-                            path: directory.clone(),
+                            path: directory,
                             category: kind.category(),
                             slot: None,
                             also: None,
@@ -790,46 +931,18 @@ fn scan(context: &Context<'_>) -> Scan {
             }
             (_, Err(_)) => return,
         };
-        let mut last = last_use(&anchor_metadata);
+        let mut last = anchor_metadata.last_use();
         if let Kind::Tree(tree) = *kind
             && let Ok(stamp) = fs::symlink_metadata(super::tree_stamp(cache, tree, name))
         {
             last = last.max(last_use(&stamp));
         }
-        let anchor = Anchor::of(anchor.clone(), &anchor_metadata);
+        let anchor = Anchor::of(&anchor_metadata);
         let (size, refs, linked) = if *kind == Kind::Download {
-            (Some(share(&anchor_metadata)), Vec::new(), 0)
+            (Some(anchor_metadata.share()), Vec::new(), 0)
         } else if let Some(record) = context
             .index
             .get(kind.code(), name, anchor.ino, anchor.mtime)
-        {
-            (Some(record.size), record.refs.clone(), record.linked)
-        } else if deadline.is_some_and(|deadline| Instant::now() > deadline) {
-            (None, Vec::new(), 0)
-        } else {
-            let usage = disk_usage(directory, deadline);
-            let size = usage.map(|(size, _)| {
-                if matches!(kind, Kind::Tree(TreeKind::Registry | TreeKind::Builtin)) {
-                    // The manifest beside the tree is part of it.
-                    size + share(&anchor_metadata)
-                } else {
-                    size
-                }
-            });
-            // Only entries' outputs are linked into the CAS.
-            let linked = match kind {
-                Kind::Action | Kind::Test => usage.map_or(0, |(_, linked)| linked),
-                _ => 0,
-            };
-            let refs = if *kind == Kind::Tree(TreeKind::Direct) && size.is_some() {
-                manifest_refs(&anchor.path)
-            } else {
-                Vec::new()
-            };
-            (size, refs, linked)
-        };
-        if let Some(size) = size
-            && *kind != Kind::Download
         {
             index_records
                 .lock()
@@ -839,11 +952,20 @@ fn scan(context: &Context<'_>) -> Scan {
                     name: name.clone(),
                     ino: anchor.ino,
                     mtime: anchor.mtime,
-                    size,
-                    refs: refs.clone(),
-                    linked,
+                    size: record.size,
+                    refs: record.refs.clone(),
+                    linked: record.linked,
                 });
-        }
+            (Some(record.size), record.refs.clone(), record.linked)
+        } else {
+            (None, Vec::new(), 0)
+        };
+        // Registry and builtin trees: the manifest beside the tree is part
+        // of it (added when sized below).
+        let manifest_share = match kind {
+            Kind::Tree(TreeKind::Registry | TreeKind::Builtin) => anchor_metadata.share(),
+            _ => 0,
+        };
         items
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -859,6 +981,7 @@ fn scan(context: &Context<'_>) -> Scan {
                 mark: last,
                 ctime: 0,
                 linked,
+                manifest_share,
             });
     });
     let mut items = items
@@ -872,6 +995,8 @@ fn scan(context: &Context<'_>) -> Scan {
     let mut index = index_records
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    phases.push(("stat entries", lap.elapsed()));
+    lap = Instant::now();
     // Blobs: `cas/<sha256>-<mode>[.<n>]`, last used when last linked (a
     // staging hardlinks it, which changes its ctime).
     let cas = cache.join("cas");
@@ -881,27 +1006,34 @@ fn scan(context: &Context<'_>) -> Scan {
         .filter(|name| !dotted(name))
         .collect();
     context.temporaries(&cas, "temporaries", dotted, &mut sweeps);
+    let cas_directory = open(cas.clone());
     let scanned = Mutex::new(Vec::with_capacity(blobs.len()));
     super::parallel(&blobs, 16, |name| {
-        if let Ok(metadata) = fs::symlink_metadata(cas.join(name))
-            && metadata.is_file()
+        let stat = match &cas_directory {
+            Some(directory) => Meta::at(directory, name),
+            None => rustix::fs::lstat(cas.join(name))
+                .map(|stat| Meta::of(&stat))
+                .map_err(Into::into),
+        };
+        if let Ok(metadata) = stat
+            && metadata.file
         {
-            let path = cas.join(name);
             scanned
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(Item {
                     kind: Kind::Blob,
                     name: name.clone(),
-                    last_use: last_use(&metadata).max(metadata.ctime()),
-                    size: Some(share(&metadata)),
-                    anchor: Some(Anchor::of(path, &metadata)),
+                    last_use: metadata.last_use().max(metadata.ctime),
+                    size: Some(metadata.share()),
+                    anchor: Some(Anchor::of(&metadata)),
                     refs: Vec::new(),
-                    links: metadata.nlink(),
-                    inode: (metadata.dev(), metadata.ino()),
-                    mark: last_use(&metadata).max(metadata.ctime()),
-                    ctime: ctime_ns(&metadata),
+                    links: metadata.nlink,
+                    inode: (metadata.dev, metadata.ino),
+                    mark: metadata.last_use().max(metadata.ctime),
+                    ctime: metadata.ctime_ns,
                     linked: 0,
+                    manifest_share: 0,
                 });
         }
     });
@@ -910,6 +1042,65 @@ fn scan(context: &Context<'_>) -> Scan {
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
+    phases.push(("stat blobs", lap.elapsed()));
+    lap = Instant::now();
+    // Sizing: the unsized entries, least recently used first (the
+    // budget's candidates first), for the sizing time of their own.
+    let deadline = context.sizing.map(|sizing| Instant::now() + sizing);
+    let mut pending_sizes: Vec<usize> = (0..items.len())
+        .filter(|&index| items[index].size.is_none())
+        .collect();
+    pending_sizes.sort_by_key(|&index| (items[index].last_use, items[index].kind));
+    if let Some(limit) = context.sizing_limit {
+        pending_sizes.truncate(limit);
+    }
+    let measured = Mutex::new(Vec::new());
+    super::parallel(&pending_sizes, 16, |&index| {
+        if deadline.is_some_and(|deadline| Instant::now() > deadline) {
+            return;
+        }
+        let item = &items[index];
+        let directory = context.entry_directory(item.kind, &item.name);
+        let Some((size, linked)) = disk_usage(&directory, deadline) else {
+            return;
+        };
+        let size = size + item.manifest_share;
+        // Only entries' outputs are linked into the CAS.
+        let linked = match item.kind {
+            Kind::Action | Kind::Test => linked,
+            _ => 0,
+        };
+        let refs = if item.kind == Kind::Tree(TreeKind::Direct) {
+            manifest_refs(&context.anchor_path(item.kind, &item.name))
+        } else {
+            Vec::new()
+        };
+        measured
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((index, size, linked, refs));
+    });
+    for (position, size, linked, refs) in measured
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        let item = &mut items[position];
+        if let Some(anchor) = item.anchor {
+            index.push(IndexRecord {
+                code: item.kind.code(),
+                name: item.name.clone(),
+                ino: anchor.ino,
+                mtime: anchor.mtime,
+                size,
+                refs: refs.clone(),
+                linked,
+            });
+        }
+        item.size = Some(size);
+        item.linked = linked;
+        item.refs = refs;
+    }
+    phases.push(("sizing", lap.elapsed()));
     // Last-use stamps of trees that are gone (removed by hand, or by a
     // collection killed before it removed the stamp).
     let present: HashSet<String> = items
@@ -1207,6 +1398,7 @@ fn scan(context: &Context<'_>) -> Scan {
     // A state directory without a record (written by binaries before the
     // collector, or an explicit output base nobody recorded) is never
     // removed: only a recorded workspace that is gone makes a state garbage.
+    phases.push(("scan the rest", lap.elapsed()));
     Scan {
         items,
         sweeps,
@@ -1214,6 +1406,7 @@ fn scan(context: &Context<'_>) -> Scan {
         links,
         mutable,
         index,
+        phases,
     }
 }
 
@@ -1455,6 +1648,18 @@ fn step() {
     }
 }
 
+/// The test hook `BAZEL_RS_CACHE_GC_SIZING_LIMIT=<n>`: an automatic
+/// collection sizes at most `n` new entries.
+fn sizing_limit() -> Option<usize> {
+    #[cfg(test)]
+    if let Some(limit) = tests::SIZING_LIMIT.with(std::cell::Cell::get) {
+        return Some(limit);
+    }
+    std::env::var("BAZEL_RS_CACHE_GC_SIZING_LIMIT")
+        .ok()
+        .and_then(|limit| limit.parse().ok())
+}
+
 /// [`collect`] as if it were `now` (seconds since the epoch).
 #[allow(clippy::too_many_lines)]
 fn collect_at(
@@ -1498,7 +1703,8 @@ fn collect_at(
         now,
         stale: now.saturating_sub(seconds(STALE_TEMPORARY)),
         index: Index::read(&gc.join(INDEX)),
-        deadline: automatic.then(|| Instant::now() + AUTOMATIC_SIZING),
+        sizing: automatic.then_some(AUTOMATIC_SIZING),
+        sizing_limit: automatic.then(sizing_limit).flatten(),
     };
     let mut report = Report {
         dry_run,
@@ -1510,8 +1716,10 @@ fn collect_at(
         phase = Instant::now();
     };
     report.phases.push(("trash and index", started.elapsed()));
+    let scanned = Instant::now();
     let scan = scan(&context);
-    lap(&mut report, "scan and sizing");
+    let scan_time = scanned.elapsed();
+    lap(&mut report, "scan");
     let Scan {
         mut items,
         sweeps,
@@ -1519,7 +1727,10 @@ fn collect_at(
         links,
         mutable,
         index,
+        phases: scan_phases,
     } = scan;
+    // The scan's parts, after it.
+    report.phases.extend(scan_phases);
     // Blobs whose last other link was an entry an earlier collection
     // removed: their last use went with those entries (emptying the trash
     // just changed their ctime). Left in the trash: unused; recorded by a
@@ -1552,6 +1763,15 @@ fn collect_at(
     };
     let sized = items.iter().all(|item| item.size.is_some());
     report.sized = sized;
+    if !sized {
+        let sizable = items
+            .iter()
+            .filter(|item| matches!(item.kind, Kind::Action | Kind::Test | Kind::Tree(_)));
+        let (done, all) = sizable.fold((0, 0), |(done, all), item| {
+            (done + u64::from(item.size.is_some()), all + 1)
+        });
+        report.sizing = Some((done, all));
+    }
     for item in &items {
         report.count(item.kind.category(), unit_size(item).unwrap_or(0));
     }
@@ -1606,13 +1826,31 @@ fn collect_at(
         Budget::Off => None,
         Budget::Bytes(bytes) => Some(bytes),
         Budget::Auto => {
-            let available = rustix::fs::statvfs(cache)
-                .map(|stat| stat.f_bavail.saturating_mul(stat.f_frsize))
-                .unwrap_or(0);
-            Some(super::automatic_budget(available, total))
+            let stat = rustix::fs::statvfs(cache).ok();
+            let available = stat
+                .as_ref()
+                .map_or(0, |stat| stat.f_bavail.saturating_mul(stat.f_frsize));
+            // While sizing is unfinished the cache's size is unknown: the
+            // file system's used space contains it, so the budget is at
+            // least the one a complete collection computes (docs/CACHE_GC.md,
+            // "Huge caches").
+            let size = if sized {
+                total
+            } else {
+                stat.as_ref().map_or(total, |stat| {
+                    stat.f_blocks
+                        .saturating_sub(stat.f_bfree)
+                        .saturating_mul(stat.f_frsize)
+                        .max(total)
+                })
+            };
+            Some(super::automatic_budget(available, size))
         }
     };
-    report.budget = budget.filter(|_| sized);
+    // Unfinished sizing: the budget and the ceiling apply to the sizes known
+    // (unsized entries count 0 and are never taken by them), which removes
+    // a subset of what a complete collection would.
+    report.budget = budget;
     report.sizing_over = budget.filter(|budget| !sized && total > *budget);
     report.ceiling = report
         .budget
@@ -1643,6 +1881,7 @@ fn collect_at(
             .filter(|&index| {
                 let item = &items[index];
                 !victims[index]
+                    && item.size.is_some()
                     && (item.last_use < recent_cutoff
                         || (within_window && !matches!(item.kind, Kind::Tree(_))))
                     && removable(item)
@@ -1710,7 +1949,8 @@ fn collect_at(
     }
     lap(&mut report, "decide");
     // Remove.
-    let removal_deadline = automatic.then(|| Instant::now() + AUTOMATIC_REMOVAL);
+    let removal_deadline = automatic
+        .then(|| Instant::now() + AUTOMATIC_REMOVAL.max(scan_time.min(AUTOMATIC_REMOVAL_MAX)));
     let mut removed_names: HashSet<(Kind, String)> = HashSet::new();
     let busy = AtomicU64::new(0);
     let trash = Trash::new(&gc);
@@ -1887,13 +2127,13 @@ fn collect_at(
             ));
         }
         write_orphans(&orphans_path, &records);
+        // Known to be under pressure even while sizing (the known remainder
+        // exceeds the budget); known not to be only once sized.
         let pressure_path = gc.join(super::PRESSURE);
-        if sized {
-            if pressure {
-                let _ = fs::write(&pressure_path, b"");
-            } else {
-                let _ = fs::remove_file(&pressure_path);
-            }
+        if pressure {
+            let _ = fs::write(&pressure_path, b"");
+        } else if sized {
+            let _ = fs::remove_file(&pressure_path);
         }
         report.remaining = remaining;
         super::write_stamp(
@@ -2055,7 +2295,7 @@ fn remove_concurrently(
             busy.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let Ok(metadata) = fs::symlink_metadata(&anchor.path) else {
+        let Ok(metadata) = fs::symlink_metadata(context.anchor_path(item.kind, &item.name)) else {
             return false;
         };
         unchanged(&metadata) && last_use(&metadata) < cutoffs.entries && trash.take(&directory)
@@ -2304,7 +2544,7 @@ fn remove_item(
     if item
         .anchor
         .as_ref()
-        .is_some_and(|anchor| !anchor.unchanged())
+        .is_some_and(|anchor| !anchor.unchanged(&context.anchor_path(item.kind, &item.name)))
     {
         return false;
     }
@@ -2420,6 +2660,12 @@ mod tests {
     use super::*;
 
     const DAY: i64 = 24 * 60 * 60;
+
+    thread_local! {
+        /// [`super::sizing_limit`] for this test's thread.
+        pub(super) static SIZING_LIMIT: std::cell::Cell<Option<usize>> =
+            const { std::cell::Cell::new(None) };
+    }
 
     /// A fake cache whose collections run 100 days in the future, so that
     /// entries can be dated by setting their (future) times: what is not
@@ -2682,18 +2928,19 @@ mod tests {
         assert!(fixture.cache().join("gc/pressure").exists());
         let line = report.automatic_line().unwrap();
         assert!(line.contains("over the hard ceiling of"), "{line}");
-        // Sizing unfinished, already over the budget: said so.
+        // Sizing unfinished, already over the budget, nothing removed yet:
+        // said so.
         let sizing = Report {
             total_bytes: 3 << 30,
             sizing_over: Some(1 << 30),
+            sizing: Some((12, 40)),
             ..Report::default()
         };
         let line = sizing.automatic_line().unwrap();
-        assert!(
-            line.starts_with(
-                "sizing the cache: 3.0 GiB measured so far, over the budget of 1.0 GiB"
-            ),
-            "{line}"
+        assert_eq!(
+            line,
+            "sizing the cache: 3.0 GiB measured so far (12 of 40 entries sized), \
+             over the budget of 1.0 GiB (the next command continues)"
         );
         // Within the budget again: no pressure, nothing to say.
         let report = fixture.collect(&policy(Budget::Bytes(per_entry * 4), None, None));
@@ -2743,6 +2990,129 @@ mod tests {
         );
         assert_eq!(report.categories["cas"].deleted, 4, "{report:?}");
         assert!(report.remaining <= dry.total_bytes * 2 / 5, "{report:?}");
+    }
+
+    /// Six action entries of the same size, used `ago(n)` seconds before
+    /// the fixture's now; their unit size; no index (nothing sized).
+    fn unsized_entries(fixture: &Fixture, ago: impl Fn(u8) -> i64) -> (Vec<PathBuf>, u64) {
+        let entries: Vec<PathBuf> = (0..6)
+            .map(|n| fixture.action(&id(n), 64 << 10, Some(ago(n))))
+            .collect();
+        let dry = fixture.run(
+            &policy(Budget::Off, None, None),
+            Mode::Explicit { dry_run: true },
+        );
+        fs::remove_file(fixture.cache().join("gc").join(INDEX)).unwrap();
+        (entries, dry.total_bytes / 6)
+    }
+
+    /// An automatic collection sizing at most `limit` new entries.
+    fn sizing_at_most(
+        fixture: &Fixture,
+        limit: usize,
+        policy: &Policy,
+        own: Option<&Own>,
+    ) -> Report {
+        SIZING_LIMIT.with(|cell| cell.set(Some(limit)));
+        let directory = super::super::directory(fixture.cache());
+        fs::create_dir_all(&directory).unwrap();
+        let lock = File::create(directory.join("lock")).unwrap();
+        let report = collect_at(
+            fixture.cache(),
+            policy,
+            Mode::Automatic,
+            Access::Exclusive(Some(lock)),
+            own,
+            fixture.now,
+        );
+        SIZING_LIMIT.with(|cell| cell.set(None));
+        report
+    }
+
+    #[test]
+    fn unfinished_sizing_over_the_ceiling_removes_the_known_least_recently_used() {
+        let fixture = Fixture::new();
+        // All in the window, the oldest first.
+        let (entries, per_entry) = unsized_entries(&fixture, |n| 3600 - 300 * i64::from(n));
+        // Three sized (the least recently used), known 3 × the entry: over a
+        // ceiling of 2 ×; down to the budget (1 ×) over known sizes: two go,
+        // never an unsized one, never more than the known excess.
+        let report = sizing_at_most(
+            &fixture,
+            3,
+            &policy(Budget::Bytes(per_entry), None, None),
+            None,
+        );
+        assert_eq!(report.sizing, Some((3, 6)), "{report:?}");
+        assert!(report.over_ceiling, "{report:?}");
+        assert_eq!(report.deleted_entries, 2, "{report:?}");
+        assert!(!entries[0].exists() && !entries[1].exists());
+        assert!(entries[2..].iter().all(|entry| entry.exists()));
+        let line = report.automatic_line().unwrap();
+        assert!(
+            line.contains(" (sizing: 3 of 6 entries sized so far; budget "),
+            "{line}"
+        );
+        assert!(line.contains(", over the hard ceiling of "), "{line}");
+        // The sizes stay in the index: the next run sizes the next three.
+        let report = sizing_at_most(
+            &fixture,
+            3,
+            &policy(Budget::Bytes(per_entry), None, None),
+            None,
+        );
+        assert_eq!(report.sizing, None, "{report:?}");
+        assert!(report.sized);
+    }
+
+    #[test]
+    fn unfinished_sizing_keeps_the_protections() {
+        let fixture = Fixture::new();
+        let (entries, per_entry) = unsized_entries(&fixture, |n| 3600 - 300 * i64::from(n));
+        // The collecting command used the least recently used one: kept.
+        let own = Own {
+            start: fixture.now,
+            keys: [key_prefix(&id(0)).unwrap()].into_iter().collect(),
+        };
+        let report = sizing_at_most(
+            &fixture,
+            4,
+            &policy(Budget::Bytes(per_entry), None, None),
+            Some(&own),
+        );
+        assert!(report.over_ceiling, "{report:?}");
+        assert!(entries[0].exists(), "{report:?}");
+        assert!(!entries[1].exists() && !entries[2].exists() && !entries[3].exists());
+        assert!(entries[4].exists() && entries[5].exists());
+    }
+
+    #[test]
+    fn unfinished_sizing_over_the_budget_runs_the_soft_pass_on_known_sizes() {
+        let fixture = Fixture::new();
+        // Three outside the window (2 to 4 days), three inside.
+        let (entries, per_entry) = unsized_entries(&fixture, |n| {
+            if n < 3 {
+                (4 - i64::from(n)) * DAY
+            } else {
+                3600
+            }
+        });
+        // Four sized: three outside the window, one inside (known 4 ×), a
+        // budget of 2 × (ceiling 4 ×: not above it). The soft pass takes the
+        // two least recently used outside the window, down to 2 × known.
+        let report = sizing_at_most(
+            &fixture,
+            4,
+            &policy(Budget::Bytes(per_entry * 2), None, None),
+            None,
+        );
+        assert!(!report.over_ceiling, "{report:?}");
+        assert_eq!(report.deleted_entries, 2, "{report:?}");
+        assert!(!entries[0].exists() && !entries[1].exists());
+        assert!(entries[2..].iter().all(|entry| entry.exists()));
+        // Not known to be over the budget after it: no pressure (and none
+        // cleared while sizing is unfinished).
+        assert!(!fixture.cache().join("gc/pressure").exists());
     }
 
     #[test]
