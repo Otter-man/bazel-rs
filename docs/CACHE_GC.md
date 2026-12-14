@@ -707,11 +707,21 @@ first run after the cache was written 15 s), deciding 0.5 s. Decisions:
   the scan's cost shrinks with the cache, and once nothing is pending the
   collections return to the idle delay (one an hour by default).
 
-The synthetic cache (13 GB, `max_size=2G`) converged in 19 commands at
-5.5–16 s each (1–3 times the scan), from the first command's 15.5 s (it
-sized 97,000 entries; everything was within the window and the known part
-was below the ceiling) to the budget; before, every command spent 6–10 s
-and removed nothing, forever.
+The synthetic cache (13 GB, `max_size=2G`, every entry used within 20
+hours) converged in 20 commands: the first two only sized (45,000 and
+113,000 entries, 7 s each: the known part was over the budget but below
+the ceiling, and everything was within the window), the next 17 removed
+55,000–130,000 entries each in 3.9–17.9 s (1–3 times the scan; sizing was
+complete at the 11th), the 20th reached the budget. Before, every command
+spent 6–10 s and removed nothing, forever.
+
+**The upgrade on the CI host**, reproduced: half the entries (500,000)
+sized by 0.5.17's `gc` (its index), 500,000 more unsized, all used within
+20 hours in random order, and 20,000 of the sized ones hit just before
+(the newest). The walks stopped at the frontier as intended: commands
+1–3 removed 97,000–128,000 entries each (21, 18, 17 s) while sizing
+finished, and the budget was reached at the 21st command (3.7–14.5 s each
+from the 4th on); all 20,000 recently hit entries survived.
 
 ### Reporting
 
