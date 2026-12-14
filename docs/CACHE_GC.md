@@ -244,8 +244,9 @@ inode and mtime. An automatic collection sizes new entries for at most
 starts once every entry is listed and stat'ed), least recently used first;
 while sizing is unfinished the budget and the ceiling apply to the sizes
 known so far ("Huge caches" below); the stamp records `pending`, and the
-next command continues. It empties the trash for at most 1 s before and 1 s
-after removing. `gc` prints the time of each phase; automatic collections
+next command continues. It empties the trash for at most 0.5 s before
+removing, removes for 1 s (or as long as its scan took, up to 5 s) and
+empties the trash for as long after. `gc` prints the time of each phase; automatic collections
 do under `BAZEL_RS_CACHE_GC_TIMING=1`.
 
 ### Costs (measured, release build, shared 64-core host)
@@ -712,8 +713,8 @@ first two commands).
   its marker names; another version of that repository that accepts the
   slot makes it again from its own tree.
 * An automatic collection that removed much may leave trash for the next
-  command (removal and trash bounded at 1 s each per command); the blobs
-  freed then count as unused.
+  command (removal and trash bounded at 1–5 s each per command, by the
+  scan's cost); the blobs freed then count as unused.
 * `gc` reports sizes by the collector's accounting, which `du` differs from
   by the uncounted parts (digest memo, snapshots, worktree state, output-tree
   links, lock files).
