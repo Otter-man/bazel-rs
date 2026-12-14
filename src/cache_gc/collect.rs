@@ -406,6 +406,14 @@ struct Item {
     manifest_share: u64,
 }
 
+impl Item {
+    /// An unsized direct tree: what it names (`refs`) is read only when
+    /// some tree is to be removed ([`collect_at`], the closure step).
+    fn refs_unread(&self) -> bool {
+        self.kind == Kind::Tree(TreeKind::Direct) && self.size.is_none()
+    }
+}
+
 /// Something removed whatever the policy: an abandoned temporary, a dangling
 /// pointer or link, an orphaned manifest, the state of a deleted worktree.
 #[derive(Clone, Debug)]
@@ -966,10 +974,6 @@ fn scan(context: &Context<'_>) -> Scan {
                     linked: record.linked,
                 });
             (Some(record.size), record.refs.clone(), record.linked)
-        } else if *kind == Kind::Tree(TreeKind::Direct) {
-            // Unsized, but what it names is known now: a kept tree keeps the
-            // trees its bytes name, sized or not.
-            (None, manifest_refs(&context.anchor_path(*kind, name)), 0)
         } else {
             (None, Vec::new(), 0)
         };
@@ -1223,9 +1227,6 @@ fn scan(context: &Context<'_>) -> Scan {
     }
     let mut links: HashMap<String, Vec<String>> = HashMap::new();
     let mut mutable: HashMap<String, Vec<(String, PathBuf, u64)>> = HashMap::new();
-    // Direct trees with a mutable slot the sizing time left unsized: the
-    // tree counts as unsized (its unit's size is unknown).
-    let mut unsized_slots: HashSet<String> = HashSet::new();
     for (name, file_type) in list(&slots) {
         let path = slots.join(&name);
         let Some(file_type) = file_type else {
@@ -1287,16 +1288,12 @@ fn scan(context: &Context<'_>) -> Scan {
                         .ok()
                         .and_then(|metadata| {
                             let (ino, mtime) = (metadata.ino(), mtime_ns(&metadata));
+                            // Sized whole whatever the sizing time: slots are
+                            // few, each sized once and then indexed (an
+                            // unsized one would leave its tree unsized and
+                            // cut the budget's walks for many runs).
                             let size = match context.index.get(CODE_SLOT, &name, ino, mtime) {
                                 Some(record) => Some(record.size),
-                                None if deadline
-                                    .is_some_and(|deadline| Instant::now() > deadline) =>
-                                {
-                                    // Its tree counts as unsized (below).
-                                    unsized_slots.insert(identity.clone());
-                                    None
-                                }
-                                // Started: sized whole.
                                 None => disk_size(&path, None),
                             }?;
                             index.push(IndexRecord {
@@ -1422,11 +1419,6 @@ fn scan(context: &Context<'_>) -> Scan {
     // A state directory without a record (written by binaries before the
     // collector, or an explicit output base nobody recorded) is never
     // removed: only a recorded workspace that is gone makes a state garbage.
-    for item in &mut items {
-        if item.kind == Kind::Tree(TreeKind::Direct) && unsized_slots.contains(&item.name) {
-            item.size = None;
-        }
-    }
     phases.push(("scan the rest", lap.elapsed()));
     Scan {
         items,
@@ -1954,7 +1946,10 @@ fn collect_at(
         }
         false
     };
-    if let Some(budget) = report.budget
+    // An inexact run (an unsized action or test went by age) runs no
+    // budget walk at all: its known remainder can exceed the true one.
+    if exact
+        && let Some(budget) = report.budget
         && remaining > budget
         && walk(
             &mut victims,
@@ -1991,6 +1986,20 @@ fn collect_at(
             budget,
             true,
         );
+    }
+
+    // Kept direct trees keep the trees their bytes name; an unsized one's
+    // are read now, when some tree is to go.
+    if items
+        .iter()
+        .zip(&victims)
+        .any(|(item, victim)| *victim && matches!(item.kind, Kind::Tree(_)))
+    {
+        for (item, victim) in items.iter_mut().zip(&victims) {
+            if !*victim && item.refs_unread() {
+                item.refs = manifest_refs(&context.anchor_path(item.kind, &item.name));
+            }
+        }
     }
     // Kept direct trees keep the trees their bytes name.
     let by_name: HashMap<(Kind, &str), usize> = items
@@ -2271,7 +2280,13 @@ fn collect_at(
             !sized || !emptied || report.stopped.is_some(),
             remaining,
             report.budget,
-            report.over_ceiling && (report.stopped.is_some() || ceiling_cut),
+            // What the stamp says for the next run: an exact run decides;
+            // an inexact one decided nothing and keeps what the last said.
+            if exact {
+                report.over_ceiling && (report.stopped.is_some() || ceiling_cut)
+            } else {
+                trimming
+            },
         );
         lap(&mut report, "trash after");
     } else {
@@ -3258,6 +3273,41 @@ mod tests {
             !e1.exists() && !e2.exists() && e3.exists() && e4.exists(),
             "{report:?}"
         );
+    }
+
+    #[test]
+    fn an_unsized_entry_taken_by_age_leaves_the_budget_undecided() {
+        // The re-check's counterexample: `a` unsized and past the age limit,
+        // its output's CAS half (large) among the known sizes; e1 sized,
+        // outside the window. With the budget at e1 and its blob, the
+        // complete collection takes `a` by age and keeps e1 (what remains
+        // is the budget).
+        let fixture = Fixture::new();
+        let e1 = linked_action(&fixture, 1, 2 * DAY);
+        let pair = fixture
+            .run(
+                &policy(Budget::Off, None, None),
+                Mode::Explicit { dry_run: true },
+            )
+            .total_bytes;
+        let a = fixture.action(&id(2), 640 << 10, Some(100 * DAY));
+        let cas = fixture.cache().join("cas");
+        fs::hard_link(a.join("outputs/out"), cas.join(format!("{}-555", id(2)))).unwrap();
+        let report = sizing_at_most(
+            &fixture,
+            0,
+            &policy(Budget::Bytes(pair), Some(60), None),
+            None,
+        );
+        assert!(report.cut, "{report:?}");
+        assert!(!a.exists(), "{report:?}");
+        assert!(e1.exists(), "{report:?}");
+        // (Its blob, unlinked then, goes by age too.)
+        assert_eq!(report.categories["actions"].deleted, 1, "{report:?}");
+        // Sized: the same decision.
+        let e3 = linked_action(&fixture, 3, 100 * DAY);
+        let report = fixture.collect(&policy(Budget::Bytes(pair), Some(60), None));
+        assert!(!report.cut && !e3.exists() && e1.exists(), "{report:?}");
     }
 
     #[test]

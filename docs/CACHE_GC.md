@@ -626,9 +626,14 @@ same frontier from run to run) — the budget's candidates come first — for
 1 s of their own in an automatic collection (all of them in `gc`). An entry
 whose sizing started is sized whole, however long its walk takes (else one
 larger than a second's walk would never be sized, sizing would never end
-and every command would scan); so is a mutable slot (a direct tree whose
-slot the time left unsized counts as unsized). What was sized is recorded
-in the index at every run, finished or not.
+and every command would scan). Its cost follows its file count, not its
+bytes; an exclusive collection holds the cache lock through it, so a
+command starting meanwhile waits (with the note after a second). Mutable
+slots are sized whole whatever the time (they are few, each sized once and
+then indexed; an unsized one would leave its tree unsized and cut the
+walks for many runs). An unsized direct tree's `refs` are read only when
+some tree is to go. What was sized is recorded in the index at every run,
+finished or not.
 
 ### Removal before sizing is complete
 
@@ -642,7 +647,8 @@ downloads are always sized: their size is their stat).
   upper bound of the cache under compression, reflinks or stores mounted
   from other file systems, nor when `statvfs` fails. On a disk with less
   than 640 GiB free plus cache this only delays the smaller budget until
-  sizing is complete.
+  sizing is complete; meanwhile the line and the stamp show the cap
+  (`budget 64.0 GiB`).
 * **The walks follow the complete order.** The soft pass and the ceiling
   walk their candidates in the complete collection's order `L` (least
   recently used, kind, name), unsized ones included, and **stop at the
@@ -653,9 +659,11 @@ downloads are always sized: their size is their stat).
   the known remainder `R_k` (`K` minus what the age limits took) is at most
   the true one `R` — provided no unsized action or test went by age: their
   outputs' CAS halves are among the known sizes (blobs), and the complete
-  collection would subtract them; if one did, the run is not *exact*
-  (below). Along the common prefix both subtract the same known amounts, so
-  `R_k ≤ R` at every step. Whenever the partial walk takes a candidate, its
+  collection would subtract them. If one did, the run is not *exact* and
+  runs **no budget walk at all** — neither the soft pass nor the ceiling,
+  and it sets no pressure (only the age limits remove; the next run, with
+  those entries gone, decides). Along the common prefix both subtract the
+  same known amounts, so `R_k ≤ R` at every step. Whenever the partial walk takes a candidate, its
   `R_k > B_up ≥ B`, so `R > B` and the complete walk takes it too: the
   partial prefix is no longer than the complete one.
 * **The ceiling and pressure need an exact run**: no cut in the soft pass
@@ -672,7 +680,8 @@ downloads are always sized: their size is their stat).
 * **A cut ceiling walk goes on.** When the ceiling applied and its walk was
   cut, the stamp says `trimming`: the next run, sizing further, continues
   down to the budget even if the known remainder is below the ceiling
-  then.
+  then. An inexact run decides nothing about it and keeps what the stamp
+  said (it reads it only when exact).
 * **Converges.** Sizing runs in the walks' order, so each run moves the
   frontier (the first unsized candidate) by a second's worth of sizing,
   and the walks remove up to it. An index written by an earlier version
