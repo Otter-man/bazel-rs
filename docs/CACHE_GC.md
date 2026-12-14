@@ -658,34 +658,46 @@ the known total and `T ≥ K` the true one.
 
 ### Bounding the whole run
 
-Measured on the synthetic million-entry cache (numbers in "Costs" below):
-listing and stat'ing every anchor is most of the scan. Decisions:
+Measured first, on the synthetic million-entry cache (release build): the
+scan — listing every category and stat'ing every anchor and blob — takes
+4–5 s per command once the directories are in the dentry cache (listing
+0.6–0.8 s, a million anchors 0.6–1.0 s, 1.1 million blobs 2.0 s; the
+first run after the cache was written 15 s), deciding 0.5 s. Decisions:
 
-* anchors and blobs are stat'ed relative to their directories'
-  descriptors (one path component each, not an absolute lookup), and the
-  scan keeps no paths per entry (they are derived from the kind and name
-  when needed), which bounds its memory;
-* while the cache is far over its limits, the removal bound grows with the
-  scan's own cost (up to the time the scan took, at most 5 s): a run that
-  spent seconds scanning removes for as long, so the overhead per removed
-  entry stays bounded and the cache converges in fewer commands;
-* no incremental scan across commands: last uses move with every hit, and
-  a listing kept from an earlier command would decide on stale ones (and
-  any removal would have to stat its victims again anyway); the cost per
-  command is the scan, which shrinks with the cache, and collections
-  return to the idle delay once nothing is pending.
+* **Stat relative to the directories' descriptors**, and **no paths kept
+  per entry** (anchors and directories are derived from kind and name):
+  peak RSS of the collecting command 0.9–1.0 GB at 2.1 million entries
+  (1.7 GB before), falling with the cache.
+* **Removal and the trash scale with the scan.** An automatic collection
+  removes for as long as its scan took (1–5 s), then empties the trash for
+  as long (renaming into the trash frees nothing; with a 1 s trash bound
+  the trash grew by 40,000 entries per command). Under the exclusive lock
+  entries other than trees are removed on up to 8 threads (each removal is
+  its own rename or unlink).
+* **No incremental scan across commands.** Last uses move with every hit:
+  a listing kept from an earlier command would decide on stale marks (and
+  every victim would have to be stat'ed again before its removal anyway);
+  the scan's cost shrinks with the cache, and once nothing is pending the
+  collections return to the idle delay (one an hour by default).
+
+The synthetic cache (13 GB, `max_size=2G`) converged in 19 commands at
+5.5–16 s each (1–3 times the scan), from the first command's 15.5 s (it
+sized 97,000 entries; everything was within the window and the known part
+was below the ceiling) to the budget; before, every command spent 6–10 s
+and removed nothing, forever.
 
 ### Reporting
 
 While sizing and removing:
 
 ```
-bazel-rs: cache garbage collection: deleted 41210 of 1100009 entries, reclaimed 1.2 GiB of 2.3 GiB in 3.10 s (sizing: 120000 of 1000009 entries sized so far; budget 2.0 GiB, over the hard ceiling of 4.0 GiB)
+bazel-rs: cache garbage collection: deleted 151024 of 2100009 entries, reclaimed 1.1 GiB of 4.4 GiB in 16.13 s (sizing: 222161 of 1000004 entries sized so far; budget 2.0 GiB, over the hard ceiling of 4.0 GiB); stopped: time is up (the next command continues)
 ```
 
-and while sizing with nothing removable yet: `sizing the cache: 2.3 GiB
-measured so far (120000 of 1000009 entries sized), over the budget of
-2.0 GiB (the next command continues)`.
+and while sizing with nothing removable yet: `sizing the cache: 3.2 GiB
+measured so far (96989 of 1000003 entries sized), over the budget of
+2.0 GiB (the next command continues)` (measured, the synthetic cache's
+first two commands).
 
 ## Limits
 
