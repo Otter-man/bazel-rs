@@ -240,9 +240,11 @@ linked part); version 1, `gc/index`, stays the earlier binaries', so that
 neither overwrites the other's; also
 the identities pointers name), valid while the entry's anchor keeps its
 inode and mtime. An automatic collection sizes new entries for at most
-1 s (walks relative to their directories' descriptors); the size budget
-waits until all are sized; the stamp records `pending`, and the next
-command continues. It empties the trash for at most 1 s before and 1 s
+1 s of its own (walks relative to their directories' descriptors; the time
+starts once every entry is listed and stat'ed), least recently used first;
+while sizing is unfinished the budget and the ceiling apply to the sizes
+known so far ("Huge caches" below); the stamp records `pending`, and the
+next command continues. It empties the trash for at most 1 s before and 1 s
 after removing. `gc` prints the time of each phase; automatic collections
 do under `BAZEL_RS_CACHE_GC_TIMING=1`.
 
@@ -585,6 +587,105 @@ locked and removed per command.
   host, e.g. hourly): it waits until no command uses the cache (on a host
   that is never idle it can wait long: a waiting exclusive flock does not
   hold back new shared ones), then collects without time bounds.
+
+## Huge caches: sizing that converges
+
+**Report (bwllaming/code CI runner ci02-03, 0.5.17).** One shared cache,
+collections after every command (the last one left work), every one
+printing `sizing the cache: 166.8 GiB measured so far, over the budget of
+35.0 GiB; removal starts once every entry is sized`, the measured part
+growing 0.3–0.5 GiB per command — about what each command adds. The cache
+was ~350 GB, ~1M entries, its disk filling. Nothing was ever removed.
+
+**Reproduced** (0.5.17, synthetic cache: 1,000,000 action entries, each an
+output hardlinked into the CAS, 100,000 unlinked blobs, 13 GB, every entry
+used within 20 hours; `--experimental_disk_cache_gc_max_size=2G`): every
+command printed `sizing the cache: 2.3 GiB measured so far` (the blobs,
+whose size is their stat; not one action entry was ever sized), and took
+6.0–9.9 s more (scan and sizing 5.2–8.8 s, decide 0.6 s) at 1.7 GB peak
+RSS. Two causes:
+
+1. **The sizing deadline included the scan.** It was set before the
+   collector listed every category and stat'ed every entry's anchor; on a
+   cache of a million entries that alone takes longer than the second, so
+   no new entry was ever sized.
+2. **Removal waited for complete sizing.** The budget, the ceiling and the
+   pressure flag were applied only once every entry was sized.
+
+### Sizing time is its own
+
+The scan first lists every category and stats every anchor (last use,
+inode, mtime: what every decision but the budget needs), taking sizes
+from the index. Then the unsized entries are sized **least recently used
+first** — the budget's candidates come first — for at most 1 s of their
+own in an automatic collection (all of them in `gc`). What was sized is
+recorded in the index at every run, finished or not, so each run adds a
+second's worth.
+
+### Removal before sizing is complete
+
+While some entries are unsized, the collection decides on the sizes it
+knows: an unsized entry counts 0 in the total and is never removed by the
+budget or the ceiling (it may go by age, which needs no size). Let `K` be
+the known total and `T ≥ K` the true one.
+
+* **The budget is an upper bound.** The automatic budget (10 % of free
+  space plus the cache) is computed with the file system's used space
+  (`f_blocks − f_bfree`, which contains the cache) instead of `K`, so it is
+  at least the budget the complete collection would use (`B_up ≥ B`); the
+  ceiling is `2 B_up ≥ 2 B`. An explicit `max_size` is exact.
+* **Soft pass** when `K > B_up`, **ceiling** when what is known to remain
+  after the soft pass exceeds `2 B_up`: the same least-recently-used walks,
+  protections and windows as before, over sized entries only, until the
+  known remainder is at most `B_up`.
+* **Never more than a complete collection.** Both walks remove a prefix,
+  in least-recently-used order `L`, of the candidates. The complete
+  collection removes the shortest prefix `P` of `L` whose size reaches its
+  excess `E = T − B`; the partial one stops at the shortest prefix whose
+  *sized* part reaches `E_k = K − B_up`. With `U = T − K` the unsized
+  total: `sized(P) ≥ size(P) − U ≥ E − U ≥ K − B ≥ E_k`, so the partial
+  prefix is no longer than `P`, and what it removes (its sized part) is a
+  subset of what the complete collection removes. The ceiling's condition
+  is sound for the same reason (`K > 2 B_up` implies `T > 2 B`).
+* **Converges.** Each run sizes the least recently used unsized entries
+  for a second, and removes known excess; the known part of the excess
+  grows until sizing is complete, and then the collection is the
+  complete one.
+* **Pressure** (`gc/pressure`) is set when the known remainder after the
+  soft pass exceeds the budget (then the true one does); it is cleared only
+  by a complete collection. The stamp's `total` is the known remainder
+  while sizing is unfinished (a lower bound).
+
+### Bounding the whole run
+
+Measured on the synthetic million-entry cache (numbers in "Costs" below):
+listing and stat'ing every anchor is most of the scan. Decisions:
+
+* anchors and blobs are stat'ed relative to their directories'
+  descriptors (one path component each, not an absolute lookup), and the
+  scan keeps no paths per entry (they are derived from the kind and name
+  when needed), which bounds its memory;
+* while the cache is far over its limits, the removal bound grows with the
+  scan's own cost (up to the time the scan took, at most 5 s): a run that
+  spent seconds scanning removes for as long, so the overhead per removed
+  entry stays bounded and the cache converges in fewer commands;
+* no incremental scan across commands: last uses move with every hit, and
+  a listing kept from an earlier command would decide on stale ones (and
+  any removal would have to stat its victims again anyway); the cost per
+  command is the scan, which shrinks with the cache, and collections
+  return to the idle delay once nothing is pending.
+
+### Reporting
+
+While sizing and removing:
+
+```
+bazel-rs: cache garbage collection: deleted 41210 of 1100009 entries, reclaimed 1.2 GiB of 2.3 GiB in 3.10 s (sizing: 120000 of 1000009 entries sized so far; budget 2.0 GiB, over the hard ceiling of 4.0 GiB)
+```
+
+and while sizing with nothing removable yet: `sizing the cache: 2.3 GiB
+measured so far (120000 of 1000009 entries sized), over the budget of
+2.0 GiB (the next command continues)`.
 
 ## Limits
 
