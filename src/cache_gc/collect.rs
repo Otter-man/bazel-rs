@@ -1101,6 +1101,7 @@ fn scan(context: &Context<'_>) -> Scan {
         item.refs = refs;
     }
     phases.push(("sizing", lap.elapsed()));
+    lap = Instant::now();
     // Last-use stamps of trees that are gone (removed by hand, or by a
     // collection killed before it removed the stamp).
     let present: HashSet<String> = items
@@ -1949,8 +1950,11 @@ fn collect_at(
     }
     lap(&mut report, "decide");
     // Remove.
-    let removal_deadline = automatic
-        .then(|| Instant::now() + AUTOMATIC_REMOVAL.max(scan_time.min(AUTOMATIC_REMOVAL_MAX)));
+    // Removal (and emptying the trash after it) for as long as the scan
+    // took, between 1 and 5 s: on a huge cache the overhead per removed
+    // entry stays bounded, and the trash keeps pace with the renames.
+    let removal_time = AUTOMATIC_REMOVAL.max(scan_time.min(AUTOMATIC_REMOVAL_MAX));
+    let removal_deadline = automatic.then(|| Instant::now() + removal_time);
     let mut removed_names: HashSet<(Kind, String)> = HashSet::new();
     let busy = AtomicU64::new(0);
     let trash = Trash::new(&gc);
@@ -1981,6 +1985,66 @@ fn collect_at(
     let mut position = 0;
     let mut kept = 0u64;
     let mut kept_linked = 0u64;
+    if !shared && !dry_run {
+        // Under the exclusive lock: trees one at a time (their slots'
+        // writer locks), then the other entries on up to 8 threads (each
+        // removal is its own rename or unlink; a huge cache removes tens of
+        // thousands per second this way).
+        let outcomes = Mutex::new(Vec::with_capacity(order.len()));
+        let out_of_time = std::sync::atomic::AtomicBool::new(false);
+        let attempt = |index: usize| {
+            if removal_deadline.is_some_and(|deadline| Instant::now() > deadline) {
+                out_of_time.store(true, Ordering::Relaxed);
+                return;
+            }
+            let removed = remove_item(
+                &context,
+                &items[index],
+                &trash,
+                &pointers,
+                &links,
+                &mutable,
+                &busy,
+            );
+            outcomes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((index, removed));
+        };
+        let (trees, others): (Vec<usize>, Vec<usize>) = order
+            .iter()
+            .partition(|&&index| matches!(items[index].kind, Kind::Tree(_)));
+        for index in trees {
+            attempt(index);
+        }
+        super::parallel(&others, 8, |&index| attempt(index));
+        let mut attempted = vec![false; items.len()];
+        for (index, removed) in outcomes
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            attempted[index] = true;
+            if removed {
+                removed_any(&mut report, &items[index]);
+            } else {
+                kept += unit_size(&items[index]).unwrap_or(0);
+                kept_linked += items[index].linked;
+            }
+        }
+        if out_of_time.load(Ordering::Relaxed) {
+            report.stopped = Some("time is up (the next command continues)");
+        }
+        // What was not attempted (out of time) stays.
+        for item in order
+            .iter()
+            .filter(|&&index| !attempted[index])
+            .map(|&index| &items[index])
+        {
+            kept += unit_size(item).unwrap_or(0);
+            kept_linked += item.linked;
+        }
+        order.clear();
+    }
     while position < order.len() {
         if removal_deadline.is_some_and(|deadline| Instant::now() > deadline) {
             report.stopped = Some("time is up (the next command continues)");
@@ -1991,17 +2055,7 @@ fn collect_at(
             position += 1;
             continue;
         }
-        if !shared {
-            let item = &items[order[position]];
-            if remove_item(&context, item, &trash, &pointers, &links, &mutable, &busy) {
-                removed_any(&mut report, item);
-            } else {
-                kept += unit_size(item).unwrap_or(0);
-                kept_linked += item.linked;
-            }
-            position += 1;
-            continue;
-        }
+
         // A batch under the admission lock: no command registers meanwhile,
         // so the live commands listed now are all that can use an entry.
         let Ok(admission) = super::open_lock_file(&gc.join(super::ADMISSION)) else {
@@ -2068,7 +2122,7 @@ fn collect_at(
     if !dry_run {
         // Emptying the trash and removing the blobs it unlinked share one
         // bound.
-        let trash_deadline = automatic.then(|| Instant::now() + AUTOMATIC_TRASH);
+        let trash_deadline = automatic.then(|| Instant::now() + AUTOMATIC_TRASH.max(removal_time));
         let (emptied, orphans) = empty_trash(&trash.root, trash_deadline);
         report.trash_emptied = emptied;
         // Blobs that only the removed entries linked are unlinked now; the
