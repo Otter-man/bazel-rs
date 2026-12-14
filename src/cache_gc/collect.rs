@@ -1684,6 +1684,15 @@ fn lru_key(item: &Item) -> (i64, Kind, &str) {
     (item.last_use, item.kind, item.name.as_str())
 }
 
+/// How long an automatic collection sizes new entries.
+fn sizing_time() -> Duration {
+    #[cfg(test)]
+    if let Some(time) = tests::SIZING_TIME.with(std::cell::Cell::get) {
+        return time;
+    }
+    AUTOMATIC_SIZING
+}
+
 /// The test hook `BAZEL_RS_CACHE_GC_SIZING_LIMIT=<n>`: an automatic
 /// collection sizes at most `n` new entries.
 fn sizing_limit() -> Option<usize> {
@@ -1739,7 +1748,7 @@ fn collect_at(
         now,
         stale: now.saturating_sub(seconds(STALE_TEMPORARY)),
         index: Index::read(&gc.join(INDEX)),
-        sizing: automatic.then_some(AUTOMATIC_SIZING),
+        sizing: automatic.then(sizing_time),
         sizing_limit: automatic.then(sizing_limit).flatten(),
     };
     let mut report = Report {
@@ -2786,6 +2795,9 @@ mod tests {
         /// [`super::sizing_limit`] for this test's thread.
         pub(super) static SIZING_LIMIT: std::cell::Cell<Option<usize>> =
             const { std::cell::Cell::new(None) };
+        /// [`super::sizing_time`] for this test's thread.
+        pub(super) static SIZING_TIME: std::cell::Cell<Option<Duration>> =
+            const { std::cell::Cell::new(None) };
     }
 
     /// A fake cache whose collections run 100 days in the future, so that
@@ -3184,6 +3196,130 @@ mod tests {
         );
         assert_eq!(report.sizing, None, "{report:?}");
         assert!(report.sized);
+    }
+
+    /// An action entry `n` whose output is hardlinked into the CAS (as
+    /// every published output is), last used `ago` seconds before now.
+    fn linked_action(fixture: &Fixture, n: u8, ago: i64) -> PathBuf {
+        let entry = fixture.action(&id(n), 64 << 10, Some(ago));
+        let cas = fixture.cache().join("cas");
+        fs::create_dir_all(&cas).unwrap();
+        fs::hard_link(
+            entry.join("outputs/out"),
+            cas.join(format!("{}-555", id(n))),
+        )
+        .unwrap();
+        entry
+    }
+
+    #[test]
+    fn a_walk_stops_at_the_first_unsized_entry() {
+        // The counterexample of the review: everything outside the window;
+        // e1 and e2 the oldest and unsized, e3 and e4 sized; each entry's
+        // output shares its inode with a blob (sized: its stat). With the
+        // budget at half the cache the complete collection removes e1 and
+        // e2 and keeps e3 and e4.
+        let fixture = Fixture::new();
+        let e3 = linked_action(&fixture, 3, 3 * DAY);
+        let e4 = linked_action(&fixture, 4, 2 * DAY);
+        let pair = fixture
+            .run(
+                &policy(Budget::Off, None, None),
+                Mode::Explicit { dry_run: true },
+            )
+            .total_bytes
+            / 2;
+        let e1 = linked_action(&fixture, 1, 5 * DAY);
+        let e2 = linked_action(&fixture, 2, 4 * DAY);
+        let complete = 4 * pair;
+        // Partial: the walk meets e1 first and stops — never e3.
+        let report = sizing_at_most(
+            &fixture,
+            0,
+            &policy(Budget::Bytes(complete / 2), None, None),
+            None,
+        );
+        assert!(report.cut && report.deleted_entries == 0, "{report:?}");
+        assert!(e1.exists() && e2.exists() && e3.exists() && e4.exists());
+        // Far above the known ceiling, too: no ceiling after a cut walk.
+        let report = sizing_at_most(
+            &fixture,
+            0,
+            &policy(Budget::Bytes(pair / 2), None, None),
+            None,
+        );
+        assert!(report.cut && !report.over_ceiling, "{report:?}");
+        assert_eq!(report.deleted_entries, 0, "{report:?}");
+        assert!(e3.exists() && e4.exists());
+        // Sized (an explicit collection): the complete decision.
+        let report = fixture.collect(&policy(Budget::Bytes(complete / 2), None, None));
+        assert!(!report.cut, "{report:?}");
+        assert!(
+            !e1.exists() && !e2.exists() && e3.exists() && e4.exists(),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn a_hot_entry_sized_long_ago_survives_an_unfinished_ceiling() {
+        // The upgrade on the CI host: an index sized in listing order, an
+        // entry in it hit a minute ago (the newest), older ones unsized.
+        let fixture = Fixture::new();
+        let hot = linked_action(&fixture, 9, 3600);
+        fixture.run(
+            &policy(Budget::Off, None, None),
+            Mode::Explicit { dry_run: true },
+        );
+        set_times(
+            &fixture
+                .cache()
+                .join("actions")
+                .join(id(9))
+                .join("manifest.json"),
+            fixture.now - 60,
+        );
+        let older: Vec<PathBuf> = (0..5)
+            .map(|n| linked_action(&fixture, n, 3000 - 100 * i64::from(n)))
+            .collect();
+        // Far above the ceiling by known sizes (the blobs and the hot
+        // entry): the ceiling applies, and its walk stops at the oldest
+        // (unsized) entry.
+        let report = sizing_at_most(&fixture, 0, &policy(Budget::Bytes(1), None, None), None);
+        assert!(report.over_ceiling, "{report:?}");
+        assert_eq!(report.deleted_entries, 0, "{report:?}");
+        assert!(hot.exists() && older.iter().all(|entry| entry.exists()));
+        // It goes on from there next time (the stamp).
+        let stamp = fs::read_to_string(fixture.cache().join("gc/stamp")).unwrap();
+        assert!(stamp.contains("trimming"), "{stamp}");
+        // Sizing the two oldest: they go, the hot one stays.
+        let report = sizing_at_most(&fixture, 2, &policy(Budget::Bytes(1), None, None), None);
+        assert!(!older[0].exists() && !older[1].exists(), "{report:?}");
+        assert!(hot.exists() && older[2..].iter().all(|entry| entry.exists()));
+    }
+
+    #[test]
+    fn an_entry_started_is_sized_whole() {
+        let fixture = Fixture::new();
+        let entry = fixture.action(&id(1), 10, Some(2 * DAY));
+        // Its walk takes far longer than the sizing time.
+        for n in 0..4000 {
+            fs::write(entry.join(format!("outputs/f{n}")), b"x").unwrap();
+        }
+        SIZING_TIME.with(|cell| cell.set(Some(Duration::from_millis(1))));
+        let directory = super::super::directory(fixture.cache());
+        fs::create_dir_all(&directory).unwrap();
+        let lock = File::create(directory.join("lock")).unwrap();
+        let report = collect_at(
+            fixture.cache(),
+            &policy(Budget::Off, None, None),
+            Mode::Automatic,
+            Access::Exclusive(Some(lock)),
+            None,
+            fixture.now,
+        );
+        SIZING_TIME.with(|cell| cell.set(None));
+        assert!(report.sized, "{report:?}");
+        assert!(report.total_bytes > 4000 * 512, "{report:?}");
     }
 
     #[test]
