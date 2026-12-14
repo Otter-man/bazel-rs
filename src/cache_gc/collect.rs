@@ -324,7 +324,9 @@ struct Meta {
 }
 
 impl Meta {
-    #[cfg_attr(not(target_os = "linux"), allow(clippy::useless_conversion))]
+    // The field types differ between platforms (macOS: 16-bit links and
+    // modes).
+    #[allow(clippy::useless_conversion)]
     fn of(stat: &rustix::fs::Stat) -> Self {
         let ns = |secs: i64, nanos: i64| secs.saturating_mul(1_000_000_000).saturating_add(nanos);
         let mtime = i64::from(stat.st_mtime);
