@@ -773,3 +773,89 @@ fn a_symlink_output_never_links_a_producer_entry_the_build_did_not_check() {
     );
     assert_eq!(fs::read_to_string(&second).unwrap(), "echo hi\n");
 }
+
+/// A cache whose sizing is unfinished (here an automatic collection sizes
+/// at most two new entries: the test hook `BAZEL_RS_CACHE_GC_SIZING_LIMIT`)
+/// and already over the hard ceiling by the sizes it knows: the first
+/// automatic collection removes the least recently used of what it sized —
+/// never an unsized entry — and says how far sizing is.
+#[test]
+fn removal_starts_before_sizing_is_complete() {
+    let fixture = Fixture::new();
+    // Built without collections: nothing is sized.
+    let output = fixture.run(
+        "ws",
+        &[
+            "build",
+            "--experimental-builtin-modules=false",
+            "//:a",
+            "//:b",
+            "//:c",
+            "//:d",
+        ],
+        &[("BAZEL_RS_CACHE_GC", "off")],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!fixture.cache().join("gc/index2").exists());
+    fixture.backdate(3);
+    let describe = || {
+        list(&fixture.cache().join("actions"))
+            .iter()
+            .map(|entry| {
+                let outputs: Vec<String> = walk_names(&entry.join("outputs"));
+                format!("{}: {outputs:?}", entry.display())
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let listed = describe();
+    let before = list(&fixture.cache().join("actions"));
+    let output = fixture.run(
+        "ws",
+        &[
+            "build",
+            "--experimental-builtin-modules=false",
+            "--experimental_disk_cache_gc_idle_delay=0",
+            "--experimental_disk_cache_gc_max_size=1",
+            "//:a",
+        ],
+        &[("BAZEL_RS_CACHE_GC_SIZING_LIMIT", "2")],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("bazel-rs: cache garbage collection: deleted "),
+        "{stderr}"
+    );
+    assert!(stderr.contains(" (sizing: 2 of "), "{stderr}");
+    assert!(stderr.contains("over the hard ceiling of 2 B)"), "{stderr}");
+    // The two sized (least recently used) went; //:a (used now) stays. (The
+    // build added an entry of its own: the volatile status's.)
+    let left = before.iter().filter(|entry| entry.exists()).count();
+    assert_eq!(
+        left,
+        before.len() - 2,
+        "{stderr}\nbefore:\n{listed}\nafter:\n{}",
+        describe()
+    );
+    assert!(cached(&fixture, "a.txt"));
+    let again = fixture.build("ws", &["//:a", "//:b", "//:c", "//:d"], &[]);
+    assert_eq!(executed(&again), 2, "{again}");
+}
+
+/// The file names below `directory`, recursively.
+fn walk_names(directory: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    for path in list(directory) {
+        if path.is_dir() && !path.is_symlink() {
+            names.extend(walk_names(&path));
+        } else {
+            names.push(path.file_name().unwrap().to_string_lossy().into_owned());
+        }
+    }
+    names
+}
