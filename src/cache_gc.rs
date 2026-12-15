@@ -248,8 +248,26 @@ impl Policy {
 /// The automatic size budget for a cache of `size` bytes on a file system
 /// with `available` bytes free: 10% of both, between 10 and 64 GiB.
 pub fn automatic_budget(available: u64, size: u64) -> u64 {
-    (available.saturating_add(size) / 100 * BUDGET_PERCENT).clamp(BUDGET_FLOOR, BUDGET_CAP)
+    automatic_limits(available, size, BUDGET_FLOOR).0
 }
+
+/// The automatic budget (10% of `available` plus `size`, between `floor`
+/// and 64 GiB) and the automatic hard ceiling: twice the budget, or half
+/// of what the cache could have (its size plus what its file system has
+/// free), whichever is larger (docs/CACHE_GC.md, "The free-space
+/// ceiling").
+pub fn automatic_limits(available: u64, size: u64, floor: u64) -> (u64, u64) {
+    let could_have = available.saturating_add(size);
+    let budget = (could_have / 100 * BUDGET_PERCENT).clamp(floor.min(BUDGET_CAP), BUDGET_CAP);
+    let ceiling = budget
+        .saturating_mul(CEILING_FACTOR)
+        .max(could_have / CEILING_SHARE);
+    (budget, ceiling)
+}
+
+/// The automatic ceiling is at least `1 / CEILING_SHARE` of what the cache
+/// could have.
+pub const CEILING_SHARE: u64 = 2;
 
 /// Whether automatic collection is switched off (`BAZEL_RS_CACHE_GC=off`).
 fn automatic_disabled() -> bool {
@@ -1494,6 +1512,27 @@ mod tests {
         assert_eq!(automatic_budget(0, 0), BUDGET_FLOOR);
         assert_eq!(automatic_budget(3 << 40, 30 << 30), BUDGET_CAP);
         assert_eq!(automatic_budget(150 << 30, 50 << 30), 20 << 30);
+        // The free-space ceiling: half of what the cache could have, at
+        // least twice the budget.
+        const GIB: u64 = 1 << 30;
+        // The CI runners: 350 GiB free plus cache: budget 35, ceiling 175.
+        let (budget, ceiling) = automatic_limits(250 * GIB, 100 * GIB, BUDGET_FLOOR);
+        assert_eq!((budget, ceiling), (35 * GIB, 175 * GIB));
+        // A big disk: the budget at its cap, the ceiling half of it all.
+        assert_eq!(
+            automatic_limits(3 << 40, 30 * GIB, BUDGET_FLOOR),
+            (BUDGET_CAP, ((3 << 40) + 30 * GIB) / 2)
+        );
+        // A tiny disk: the budget at its floor, twice it is more than half.
+        assert_eq!(
+            automatic_limits(20 * GIB, 10 * GIB, BUDGET_FLOOR),
+            (10 * GIB, 20 * GIB)
+        );
+        // No free space reported: half the cache, or twice the budget.
+        assert_eq!(
+            automatic_limits(0, 300 * GIB, BUDGET_FLOOR),
+            (30 * GIB, 150 * GIB)
+        );
     }
 
     #[test]

@@ -642,16 +642,19 @@ idle delay, so trimming the excess each time costs one bounded run, not
 one per command. An explicit size keeps trimming to `S` (its ceiling is
 `2S`, hysteresis `S`: unchanged).
 
-**Thrash guard.** When what the in-window walk may not remove — repository
-trees inside the window, the collecting command's own entries, what live
-commands may be using — alone exceeds the ceiling, the walk cannot reach
-it and would only evict every other recent entry at every collection (the
-canary). Then nothing inside the window is removed (the age limits and the
-soft pass still run), and the line says so: `over the hard ceiling of C,
-but N in use there (nothing recent removed)`. The guard costs no disk
-safety the ceiling gave: what is in use stays in any case; what the guard
-keeps is other recent entries, which go once the floor falls below the
-ceiling (the running commands end, or the next collection).
+**No thrash guard.** When what the in-window walk may not remove —
+repository trees inside the window, the collecting command's own entries,
+what live commands may be using — alone exceeds the ceiling, the walk
+cannot reach it and takes every other recent entry (the canary's case:
+its floor, ~105 GiB, was above the old 70 GiB ceiling). A guard that then
+removed nothing recent was considered and not taken: with the free-space
+ceiling that case means what is in use alone fills more than half of the
+space the cache could have, and freeing every other recent entry is then
+what keeps the disk from filling. The canary's floor is well below the
+new ceiling (~175 GiB), and trimming to the ceiling (not the budget)
+bounds what alternating jobs lose to their excess. The line says when the
+walk could not reach the ceiling: `over the hard ceiling of C; N left in
+use`.
 
 **Pressure follows the ceiling.** `gc/pressure` makes commands mark the
 entries they use once per command, so that the in-window walk's order and
@@ -681,9 +684,11 @@ cap — the CI cache grew over days at ~380 GB/day, so most of it was
 outside the one-day window.
 
 **Reporting.** The automatic line shows the ceiling whenever it prints
-(`budget 35.0 GiB, hard ceiling 175.0 GiB`, or `over the hard ceiling of
-175.0 GiB`), and `hard ceiling once sized` while automatic sizing is
-unfinished; `gc` prints it under the budget.
+(`budget 35.0 GiB, hard ceiling 175.0 GiB`, `over the hard ceiling of
+175.0 GiB`, or `…; 101.2 GiB left in use`), and `hard ceiling once sized`
+while automatic sizing is unfinished; `gc` prints it under the budget
+(`hard ceiling once every entry is sized` for a dry run that sized
+nothing is not possible: `gc` sizes everything).
 
 **Test hooks.** `BAZEL_RS_CACHE_GC_AVAILABLE=<bytes>` replaces the
 available space and `BAZEL_RS_CACHE_GC_BUDGET_FLOOR=<bytes>` the automatic

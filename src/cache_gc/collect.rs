@@ -110,6 +110,13 @@ pub struct Report {
     /// it after the soft pass (then the window was no protection).
     pub ceiling: Option<u64>,
     pub over_ceiling: bool,
+    /// The automatic ceiling waits for complete sizing (no in-window trim
+    /// meanwhile: docs/CACHE_GC.md, "The free-space ceiling").
+    pub ceiling_once_sized: bool,
+    /// Over the ceiling, and still above it after the in-window walk took
+    /// all it may: what is left (trees inside the window, this command's
+    /// entries, what live commands may use).
+    pub in_use_over: Option<u64>,
     /// The ceiling rule went on from the last collection, whose time ran
     /// out (the cache is between the budget and the ceiling now).
     pub trim_continued: bool,
@@ -188,10 +195,13 @@ impl Report {
         if let Some(budget) = self.budget {
             detail.push(format!("budget {}", super::display_bytes(budget)));
         }
-        if self.over_ceiling
-            && let Some(ceiling) = self.ceiling
-        {
-            detail.push(format!(
+        match (self.ceiling, self.in_use_over) {
+            (Some(ceiling), Some(in_use)) if self.over_ceiling => detail.push(format!(
+                "over the hard ceiling of {}; {} left in use",
+                super::display_bytes(ceiling),
+                super::display_bytes(in_use)
+            )),
+            (Some(ceiling), None) if self.over_ceiling => detail.push(format!(
                 "{} the hard ceiling of {}",
                 if self.trim_continued {
                     "trimming on from above"
@@ -199,7 +209,14 @@ impl Report {
                     "over"
                 },
                 super::display_bytes(ceiling)
-            ));
+            )),
+            (Some(ceiling), _) => {
+                detail.push(format!("hard ceiling {}", super::display_bytes(ceiling)));
+            }
+            (None, _) if self.ceiling_once_sized => {
+                detail.push("hard ceiling once sized".to_owned());
+            }
+            (None, _) => {}
         }
         let mut line = self.summary();
         if !detail.is_empty() {
@@ -1676,6 +1693,38 @@ fn lru_key(item: &Item) -> (i64, Kind, &str) {
     (item.last_use, item.kind, item.name.as_str())
 }
 
+/// What the cache's file system has free for it: `statvfs` of the cache
+/// root (0 when it fails); the test hook `BAZEL_RS_CACHE_GC_AVAILABLE=<bytes>`
+/// replaces it.
+fn available_space(cache: &Path) -> u64 {
+    #[cfg(test)]
+    if let Some(available) = tests::AVAILABLE.with(std::cell::Cell::get) {
+        return available;
+    }
+    if let Some(available) = std::env::var("BAZEL_RS_CACHE_GC_AVAILABLE")
+        .ok()
+        .and_then(|value| value.parse().ok())
+    {
+        return available;
+    }
+    rustix::fs::statvfs(cache)
+        .map(|stat| stat.f_bavail.saturating_mul(stat.f_frsize))
+        .unwrap_or(0)
+}
+
+/// The automatic budget's floor (10 GiB); the test hook
+/// `BAZEL_RS_CACHE_GC_BUDGET_FLOOR=<bytes>` replaces it.
+fn budget_floor() -> u64 {
+    #[cfg(test)]
+    if let Some(floor) = tests::BUDGET_FLOOR.with(std::cell::Cell::get) {
+        return floor;
+    }
+    std::env::var("BAZEL_RS_CACHE_GC_BUDGET_FLOOR")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(super::BUDGET_FLOOR)
+}
+
 /// How long an automatic collection sizes new entries.
 fn sizing_time() -> Duration {
     #[cfg(test)]
@@ -1858,20 +1907,28 @@ fn collect_at(
             }
         }
     }
-    // The size budget, least recently used first.
-    let budget = match policy.budget {
-        Budget::Off => None,
-        Budget::Bytes(bytes) => Some(bytes),
-        // While sizing is unfinished the cache's size is unknown: the cap,
-        // which no automatic budget exceeds (docs/CACHE_GC.md, "Huge
-        // caches"; the file system's used space is no bound under
-        // compression, reflinks or stores on other file systems).
-        Budget::Auto if !sized => Some(super::BUDGET_CAP),
+    // The size budget, least recently used first; the hard ceiling above
+    // which entries inside the window go too, and down to what (`target`).
+    let (budget, ceiling, target) = match policy.budget {
+        Budget::Off => (None, None, None),
+        // A size the user chose: ceiling twice it, trimmed down to it.
+        Budget::Bytes(bytes) => (
+            Some(bytes),
+            Some(bytes.saturating_mul(super::CEILING_FACTOR)),
+            Some(bytes),
+        ),
+        // While sizing is unfinished the cache's size is unknown: the
+        // budget is the cap, which no automatic budget exceeds
+        // (docs/CACHE_GC.md, "Huge caches"; the file system's used space
+        // is no bound under compression, reflinks or stores on other file
+        // systems), and there is no in-window ceiling (it needs an upper
+        // bound of the size: "The free-space ceiling").
+        Budget::Auto if !sized => (Some(super::BUDGET_CAP), None, None),
+        // The free-space ceiling: a capacity, trimmed down to itself.
         Budget::Auto => {
-            let available = rustix::fs::statvfs(cache)
-                .map(|stat| stat.f_bavail.saturating_mul(stat.f_frsize))
-                .unwrap_or(0);
-            Some(super::automatic_budget(available, total))
+            let (budget, ceiling) =
+                super::automatic_limits(available_space(cache), total, budget_floor());
+            (Some(budget), Some(ceiling), Some(ceiling))
         }
     };
     // Unfinished sizing: the budget and the ceiling apply to the sizes known
@@ -1879,9 +1936,8 @@ fn collect_at(
     // a subset of what a complete collection would.
     report.budget = budget;
     report.sizing_over = budget.filter(|budget| !sized && total > *budget);
-    report.ceiling = report
-        .budget
-        .map(|budget| budget.saturating_mul(super::CEILING_FACTOR));
+    report.ceiling = ceiling;
+    report.ceiling_once_sized = policy.budget == Budget::Auto && !sized;
     let mut remaining: u64 = items
         .iter()
         .zip(&victims)
@@ -1962,10 +2018,11 @@ fn collect_at(
         exact = false;
     }
     report.cut = !exact;
-    // The window holds more than the budget: commands mark at command
-    // resolution until a soft pass reaches the budget again (known only
-    // when exact; cleared only by a complete collection).
-    let pressure = exact && report.budget.is_some_and(|budget| remaining > budget);
+    // An in-window trim is within reach (more than half the ceiling after
+    // the soft pass): commands mark at command resolution (known only when
+    // exact with a known ceiling; cleared only by a complete collection).
+    let pressure =
+        exact && ceiling.is_some_and(|ceiling| remaining > ceiling / super::CEILING_FACTOR);
     // The hard ceiling: least recently used first within the window too,
     // down to the budget, never what a live command may be using; only
     // after an exact soft pass (then the complete collection is above the
@@ -1973,19 +2030,27 @@ fn collect_at(
     // goes on down to the budget.
     let trimming = super::read_stamp(cache).is_some_and(|stamp| stamp.trimming);
     let mut ceiling_cut = false;
+    let mut window_target = None;
     if exact
-        && let (Some(budget), Some(ceiling)) = (report.budget, report.ceiling)
-        && (remaining > ceiling || (trimming && remaining > budget))
+        && let (Some(ceiling), Some(target)) = (ceiling, target)
+        && (remaining > ceiling || (trimming && remaining > target))
     {
         report.over_ceiling = true;
         report.trim_continued = remaining <= ceiling;
+        window_target = Some(target);
         ceiling_cut = walk(
             &mut victims,
             &mut remaining,
             &mut linked_removed,
-            budget,
+            target,
             true,
         );
+        // Still above it with nothing more to take (and no cut): what is
+        // left is in use (trees inside the window, this command's entries,
+        // what live commands may use). Said, not hidden.
+        if !ceiling_cut && remaining > ceiling {
+            report.in_use_over = Some(remaining);
+        }
     }
 
     // Kept direct trees keep the trees their bytes name; an unsized one's
@@ -2247,7 +2312,7 @@ fn collect_at(
                     budget: report.budget.filter(|_| exact),
                     recent_cutoff,
                     age_cutoff: age_cutoff(Kind::Blob),
-                    ceiling: report.over_ceiling,
+                    window_target,
                     deadline: trash_deadline,
                 },
             );
@@ -2303,8 +2368,8 @@ struct Unlinked {
     budget: Option<u64>,
     recent_cutoff: i64,
     age_cutoff: Option<i64>,
-    /// Above the hard ceiling: the window is no protection.
-    ceiling: bool,
+    /// Above the hard ceiling: the window is no protection down to this.
+    window_target: Option<u64>,
     /// Stop then (what is left is judged again by the next collection,
     /// as blobs no entry links).
     deadline: Option<Instant>,
@@ -2351,8 +2416,11 @@ fn collect_unlinked_blobs(
             break;
         }
         let expired = limits.age_cutoff.is_some_and(|cutoff| last < cutoff);
-        let over = limits.budget.is_some_and(|budget| remaining > budget)
-            && (limits.ceiling || last < limits.recent_cutoff);
+        let over = (limits.budget.is_some_and(|budget| remaining > budget)
+            && last < limits.recent_cutoff)
+            || limits
+                .window_target
+                .is_some_and(|target| remaining > target);
         if (expired || over) && {
             step();
             fs::remove_file(&path).is_ok()
@@ -2812,6 +2880,12 @@ mod tests {
             const { std::cell::Cell::new(None) };
         /// [`super::sizing_time`] for this test's thread.
         pub(super) static SIZING_TIME: std::cell::Cell<Option<Duration>> =
+            const { std::cell::Cell::new(None) };
+        /// [`super::available_space`] for this test's thread.
+        pub(super) static AVAILABLE: std::cell::Cell<Option<u64>> =
+            const { std::cell::Cell::new(None) };
+        /// [`super::budget_floor`] for this test's thread.
+        pub(super) static BUDGET_FLOOR: std::cell::Cell<Option<u64>> =
             const { std::cell::Cell::new(None) };
     }
 
@@ -3420,6 +3494,112 @@ mod tests {
         // Not known to be over the budget after it: no pressure (and none
         // cleared while sizing is unfinished).
         assert!(!fixture.cache().join("gc/pressure").exists());
+    }
+
+    /// An automatic collection (sizing at most `limit` new entries, None:
+    /// all) as if the file system had `available` bytes free, with an
+    /// automatic budget floor of one byte.
+    fn automatic_with(fixture: &Fixture, available: u64, limit: Option<usize>) -> Report {
+        AVAILABLE.with(|cell| cell.set(Some(available)));
+        BUDGET_FLOOR.with(|cell| cell.set(Some(1)));
+        SIZING_LIMIT.with(|cell| cell.set(limit));
+        let directory = super::super::directory(fixture.cache());
+        fs::create_dir_all(&directory).unwrap();
+        let lock = File::create(directory.join("lock")).unwrap();
+        let report = collect_at(
+            fixture.cache(),
+            &policy(Budget::Auto, None, None),
+            Mode::Automatic,
+            Access::Exclusive(Some(lock)),
+            None,
+            fixture.now,
+        );
+        AVAILABLE.with(|cell| cell.set(None));
+        BUDGET_FLOOR.with(|cell| cell.set(None));
+        SIZING_LIMIT.with(|cell| cell.set(None));
+        report
+    }
+
+    #[test]
+    fn the_automatic_ceiling_is_half_of_what_the_cache_could_have() {
+        let fixture = Fixture::new();
+        // Six entries used within the window, the oldest first.
+        let entries: Vec<PathBuf> = (0..6)
+            .map(|n| fixture.action(&id(n), 64 << 10, Some(3600 - 500 * i64::from(n))))
+            .collect();
+        let total = fixture
+            .run(
+                &policy(Budget::Off, None, None),
+                Mode::Explicit { dry_run: true },
+            )
+            .total_bytes;
+        let per_entry = total / 6;
+        // As much free as the cache: budget 10 % of twice the cache, the
+        // ceiling half of it — the cache itself. Above twice the budget,
+        // not above the ceiling: nothing recent goes.
+        let report = automatic_with(&fixture, total, None);
+        let (budget, ceiling) = super::super::automatic_limits(total, total, 1);
+        assert_eq!(
+            (report.budget, report.ceiling),
+            (Some(budget), Some(ceiling))
+        );
+        assert_eq!(ceiling, total);
+        assert!(total > 2 * budget);
+        assert!(
+            !report.over_ceiling && report.deleted_entries == 0,
+            "{report:?}"
+        );
+        assert!(entries.iter().all(|entry| entry.exists()));
+        // Above half the ceiling: pressure (an in-window trim is within
+        // reach).
+        assert!(fixture.cache().join("gc/pressure").exists());
+        let line = report.automatic_line();
+        assert_eq!(line, None);
+        // A third as much free: the ceiling (two thirds of the cache) is
+        // exceeded; the trim goes down to the ceiling, not the budget.
+        let report = automatic_with(&fixture, total / 3, None);
+        let (budget, ceiling) = super::super::automatic_limits(total / 3, total, 1);
+        assert_eq!(report.ceiling, Some(ceiling));
+        assert!(report.over_ceiling, "{report:?}");
+        assert!(ceiling > budget * 2, "{report:?}");
+        assert!(
+            report.remaining <= ceiling && report.remaining + per_entry > ceiling,
+            "{report:?}"
+        );
+        assert_eq!(report.deleted_entries, 2, "{report:?}");
+        assert!(!entries[0].exists() && !entries[1].exists());
+        assert!(entries[2..].iter().all(|entry| entry.exists()));
+        let line = report.automatic_line().unwrap();
+        assert!(
+            line.contains(&format!(
+                "over the hard ceiling of {})",
+                super::super::display_bytes(ceiling)
+            )),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn no_automatic_ceiling_while_sizing() {
+        let fixture = Fixture::new();
+        let entries: Vec<PathBuf> = (0..6)
+            .map(|n| fixture.action(&id(n), 64 << 10, Some(3600 - 500 * i64::from(n))))
+            .collect();
+        // Nothing sized, no space free: still no in-window trim (the
+        // ceiling needs the complete size).
+        let report = automatic_with(&fixture, 0, Some(0));
+        assert!(!report.sized && report.ceiling.is_none(), "{report:?}");
+        assert!(
+            report.ceiling_once_sized && !report.over_ceiling,
+            "{report:?}"
+        );
+        assert_eq!(report.deleted_entries, 0, "{report:?}");
+        assert!(entries.iter().all(|entry| entry.exists()));
+        // Sized: the ceiling (half the cache with nothing free) applies.
+        let report = automatic_with(&fixture, 0, None);
+        assert!(report.sized && report.over_ceiling, "{report:?}");
+        assert_eq!(report.deleted_entries, 3, "{report:?}");
+        assert!(entries[3..].iter().all(|entry| entry.exists()));
     }
 
     #[test]
