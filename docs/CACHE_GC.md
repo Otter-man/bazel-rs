@@ -664,8 +664,14 @@ its protection of running commands are exact to the command; it costs one
 is within reach: it is set when the known remainder after the soft pass
 exceeds half the ceiling (for an explicit size and for `2 × budget` that is
 the budget: unchanged), and cleared when a complete collection finds less.
-On the CI runners a window of more than the budget (35 GiB) is normal;
-under the old rule pressure was on permanently there.
+A cache that sits at its free-space ceiling is above half of it, so
+there pressure stays on (as under the old rule, where a window of more
+than the 35 GiB budget kept it on); it turns on later, at half the
+ceiling, leaving room for commands to register at command resolution
+before a trim starts. `trimming` (the stamp's "go on below the ceiling")
+is written only when the target is below the ceiling — an explicit size —
+so an automatic run never makes a later explicit-size run trim below its
+own `2S`.
 
 **While sizing is unfinished** the true size `T` is unknown (only the known
 `K ≤ T`), so `(available + T) / 2` has no provable upper bound from `K`:

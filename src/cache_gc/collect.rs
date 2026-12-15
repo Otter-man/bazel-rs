@@ -2024,10 +2024,12 @@ fn collect_at(
     let pressure =
         exact && ceiling.is_some_and(|ceiling| remaining > ceiling / super::CEILING_FACTOR);
     // The hard ceiling: least recently used first within the window too,
-    // down to the budget, never what a live command may be using; only
+    // down to the target (S for an explicit size, the ceiling itself for
+    // the automatic one), never what a live command may be using; only
     // after an exact soft pass (then the complete collection is above the
     // ceiling too). A trim the last collection's time or sizing cut short
-    // goes on down to the budget.
+    // goes on down to the target (only an explicit size's target is below
+    // its ceiling, so only it leaves `trimming`).
     let trimming = super::read_stamp(cache).is_some_and(|stamp| stamp.trimming);
     let mut ceiling_cut = false;
     let mut window_target = None;
@@ -2348,7 +2350,11 @@ fn collect_at(
             // What the stamp says for the next run: an exact run decides;
             // an inexact one decided nothing and keeps what the last said.
             if exact {
-                report.over_ceiling && (report.stopped.is_some() || ceiling_cut)
+                report.over_ceiling
+                    && (report.stopped.is_some() || ceiling_cut)
+                    && window_target
+                        .zip(ceiling)
+                        .is_some_and(|(target, ceiling)| target < ceiling)
             } else {
                 trimming
             },
