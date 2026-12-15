@@ -849,8 +849,22 @@ fn removal_starts_before_sizing_is_complete() {
         describe()
     );
     assert!(cached(&fixture, "a.txt"));
+    // The genrules among the two run again (the two may include a
+    // workspace status entry, by the order of their keys).
+    let genrules = before
+        .iter()
+        .filter(|entry| {
+            !entry.exists()
+                && listed.lines().any(|line| {
+                    line.starts_with(&entry.display().to_string())
+                        && ["b.txt", "c.txt", "d.txt"]
+                            .iter()
+                            .any(|name| line.contains(&format!("\"{name}\"")))
+                })
+        })
+        .count();
     let again = fixture.build("ws", &["//:a", "//:b", "//:c", "//:d"], &[]);
-    assert_eq!(executed(&again), 2, "{again}");
+    assert_eq!(executed(&again), genrules, "{again}\nbefore:\n{listed}");
 }
 
 /// The file names below `directory`, recursively.
