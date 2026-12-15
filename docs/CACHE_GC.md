@@ -686,9 +686,8 @@ outside the one-day window.
 **Reporting.** The automatic line shows the ceiling whenever it prints
 (`budget 35.0 GiB, hard ceiling 175.0 GiB`, `over the hard ceiling of
 175.0 GiB`, or `…; 101.2 GiB left in use`), and `hard ceiling once sized`
-while automatic sizing is unfinished; `gc` prints it under the budget
-(`hard ceiling once every entry is sized` for a dry run that sized
-nothing is not possible: `gc` sizes everything).
+while automatic sizing is unfinished; `gc` (which sizes everything)
+prints it under the budget.
 
 **Test hooks.** `BAZEL_RS_CACHE_GC_AVAILABLE=<bytes>` replaces the
 available space and `BAZEL_RS_CACHE_GC_BUDGET_FLOOR=<bytes>` the automatic

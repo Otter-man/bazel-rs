@@ -565,7 +565,7 @@ fn above_the_hard_ceiling_recently_used_entries_go_too() {
         "{stderr}"
     );
     assert!(
-        stderr.contains("(budget 1 B, over the hard ceiling of 2 B)"),
+        stderr.contains("(budget 1 B, over the hard ceiling of 2 B"),
         "{stderr}"
     );
     assert!(cached(&fixture, "a.txt") && cached(&fixture, "b.txt"));
@@ -575,7 +575,7 @@ fn above_the_hard_ceiling_recently_used_entries_go_too() {
     let output = fixture.gc(&["--experimental_disk_cache_gc_max_size=1"], &[]);
     let report = stdout(&output);
     assert!(
-        report.contains("hard ceiling 2 B (exceeded: recently used entries went too)"),
+        report.contains("hard ceiling 2 B (exceeded: recently used entries went too; "),
         "{report}"
     );
     assert!(
@@ -836,7 +836,7 @@ fn removal_starts_before_sizing_is_complete() {
     // Unused for three days: the soft pass takes them (and stops at the
     // first unsized entry: no ceiling after it).
     assert!(
-        stderr.contains(" entries sized so far; budget 1 B)"),
+        stderr.contains(" entries sized so far; budget 1 B, hard ceiling 2 B)"),
         "{stderr}"
     );
     // The two sized (least recently used) went; //:a (used now) stays. (The
@@ -864,4 +864,66 @@ fn walk_names(directory: &Path) -> Vec<String> {
         }
     }
     names
+}
+
+/// The automatic hard ceiling is half of what the cache could have (its
+/// size plus the free space; the test hooks `BAZEL_RS_CACHE_GC_AVAILABLE`
+/// and `BAZEL_RS_CACHE_GC_BUDGET_FLOOR` make a small cache reach it): a
+/// cache used within the recent window above twice the budget but below
+/// that ceiling keeps everything; above it, recently used entries go too.
+#[test]
+fn the_automatic_ceiling_follows_the_free_space() {
+    let fixture = Fixture::new();
+    let all = ["//:a", "//:b", "//:c", "//:d"];
+    fixture.build("ws", &all, &[]);
+    let total = reported_total(&stdout(&fixture.gc(&["--dry_run"], &[])));
+    let collect = |available: u64| {
+        let available = available.to_string();
+        let output = fixture.run(
+            "ws",
+            &[
+                "build",
+                "--experimental-builtin-modules=false",
+                "--experimental_disk_cache_gc_idle_delay=0",
+                "//:a",
+            ],
+            &[
+                ("BAZEL_RS_CACHE_GC_AVAILABLE", &available),
+                ("BAZEL_RS_CACHE_GC_BUDGET_FLOOR", "1"),
+            ],
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{stderr}");
+        stderr
+    };
+    // Three times the cache free: the budget is 40 % of the cache, the
+    // ceiling twice the cache. Nothing within the window goes.
+    let stderr = collect(3 * total);
+    assert!(!stderr.contains("hard ceiling of"), "{stderr}");
+    assert!(
+        all.iter()
+            .all(|target| cached(&fixture, &format!("{}.txt", &target[3..])))
+    );
+    // Nothing free: the ceiling is half the cache; //:b, //:c and //:d,
+    // used before this build, go (//:a is this build's). (Marks have the
+    // resolution of a second: what changed in the second a command started
+    // counts as its own.)
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let stderr = collect(0);
+    assert!(
+        stderr.contains("bazel-rs: cache garbage collection: deleted "),
+        "{stderr}"
+    );
+    assert!(stderr.contains("over the hard ceiling of "), "{stderr}");
+    assert!(cached(&fixture, "a.txt"));
+    assert!(
+        !cached(&fixture, "b.txt") || !cached(&fixture, "c.txt") || !cached(&fixture, "d.txt"),
+        "{stderr}"
+    );
+    let output = fixture.gc(&[], &[("BAZEL_RS_CACHE_GC_AVAILABLE", "0")]);
+    assert!(
+        stdout(&output).contains("  hard ceiling "),
+        "{}",
+        stdout(&output)
+    );
 }
