@@ -300,6 +300,10 @@ causes:
 
 ### The hard ceiling
 
+*(Since gc-free-ceiling the automatic ceiling is free-space based: see "The
+free-space ceiling" below, which supersedes the automatic case of this
+section; an explicit size keeps the rule here.)*
+
 The **hard ceiling** is twice the size budget (`2 × 64 GiB = 128 GiB` on a
 big disk, 20 GiB at the 10 GiB floor; with an explicit
 `--experimental_disk_cache_gc_max_size=S`, `2S`; `0` switches both off).
@@ -592,6 +596,99 @@ locked and removed per command.
   that is never idle it can wait long: a waiting exclusive flock does not
   hold back new shared ones), then collects without time bounds.
 
+## The free-space ceiling
+
+**Problem (canary cn-out32 and CI data, 0.5.19).** On bwllaming/code's CI
+runners the automatic budget is ~35 GiB (10 % of free space plus the
+cache), so the ceiling (twice the budget) was ~70 GiB — less than the
+cache entries of *one* full `//src/...` build (~95 GiB by `gc --dry_run`).
+A job keeps what it used (the collecting command's own entries), but
+evicted other jobs' recent entries, so jobs re-ran more actions. Two
+commands alternating, whose working sets together exceed the ceiling,
+evicted each other's entries at every collection (the canary rebuilt 4,300
+actions every other command), and the collection reported "over the hard
+ceiling" forever: what it may not remove — repository trees inside the
+window and the collecting command's own entries — alone stayed above the
+ceiling.
+
+**Decision (user).** The soft budget stays (10 % of free space plus the
+cache, 10–64 GiB; it removes only what is outside the recent window). For
+the **automatic** budget the hard ceiling, which trims inside the window,
+becomes
+
+    ceiling = max(2 × budget, (available + cache) / 2)
+
+— the cache may use up to half of the space it could have (its own size
+plus what its file system has free for it), and recently used entries are
+trimmed only when the disk really gets tight: ~175 GiB on those runners
+(35 GiB budget ⇒ available + cache ≈ 350 GiB). `available` is
+`f_bavail × f_frsize` of the cache root's file system (`statvfs` of the
+cache directory; a store mounted from another file system below it, or
+reached through a symbolic link, is not seen: its free space is not
+counted, its entries are). An explicit
+`--experimental_disk_cache_gc_max_size=S` keeps the ceiling `2S` (the user
+chose a size); `0` switches both off.
+
+**Trimming to the ceiling, not the budget (automatic).** Under the old rule
+the trim went down to the budget (hysteresis of one budget). Down to the
+budget from a free-space ceiling would drop ~140 GiB of recent entries on
+those runners — every other job's working set — at each crossing. The
+automatic ceiling is a capacity instead: above it, least recently used
+entries inside the window go until the cache is back at the ceiling (an
+LRU cache of that size), so the jobs whose working sets together exceed it
+lose only the excess (two alternating 95 GiB builds under a 175 GiB
+ceiling: ~15 GiB per collection, not everything). Collections run once per
+idle delay, so trimming the excess each time costs one bounded run, not
+one per command. An explicit size keeps trimming to `S` (its ceiling is
+`2S`, hysteresis `S`: unchanged).
+
+**Thrash guard.** When what the in-window walk may not remove — repository
+trees inside the window, the collecting command's own entries, what live
+commands may be using — alone exceeds the ceiling, the walk cannot reach
+it and would only evict every other recent entry at every collection (the
+canary). Then nothing inside the window is removed (the age limits and the
+soft pass still run), and the line says so: `over the hard ceiling of C,
+but N in use there (nothing recent removed)`. The guard costs no disk
+safety the ceiling gave: what is in use stays in any case; what the guard
+keeps is other recent entries, which go once the floor falls below the
+ceiling (the running commands end, or the next collection).
+
+**Pressure follows the ceiling.** `gc/pressure` makes commands mark the
+entries they use once per command, so that the in-window walk's order and
+its protection of running commands are exact to the command; it costs one
+`utimensat` per hit per command. It is needed only when an in-window trim
+is within reach: it is set when the known remainder after the soft pass
+exceeds half the ceiling (for an explicit size and for `2 × budget` that is
+the budget: unchanged), and cleared when a complete collection finds less.
+On the CI runners a window of more than the budget (35 GiB) is normal;
+under the old rule pressure was on permanently there.
+
+**While sizing is unfinished** the true size `T` is unknown (only the known
+`K ≤ T`), so `(available + T) / 2` has no provable upper bound from `K`:
+the file system's used or total size is no bound of what the collector
+counts (reflinks and deduplication can make the counted size exceed it,
+compression and other file systems below the cache make it differ), and
+`statvfs` can fail. A partial run must never trim inside the window where
+a complete one would not. So **while sizing is unfinished there is no
+automatic in-window ceiling**: the soft pass still runs (under the 64 GiB
+cap budget, "Huge caches" below) and removes what is outside the window;
+the ceiling applies from the first complete collection on. An explicit
+`max_size` keeps its exact ceiling `2S` while sizing (the walks' cut rule
+as before). On the CI upgrade this delays in-window trimming by the runs
+sizing takes (each sizes ~100,000 entries: ~10 for a million entries);
+meanwhile the soft pass removes everything outside the window down to the
+cap — the CI cache grew over days at ~380 GB/day, so most of it was
+outside the one-day window.
+
+**Reporting.** The automatic line shows the ceiling whenever it prints
+(`budget 35.0 GiB, hard ceiling 175.0 GiB`, or `over the hard ceiling of
+175.0 GiB`), and `hard ceiling once sized` while automatic sizing is
+unfinished; `gc` prints it under the budget.
+
+**Test hooks.** `BAZEL_RS_CACHE_GC_AVAILABLE=<bytes>` replaces the
+available space and `BAZEL_RS_CACHE_GC_BUDGET_FLOOR=<bytes>` the automatic
+budget's floor (10 GiB), so that tests reach the ceiling with small caches.
+
 ## Huge caches: sizing that converges
 
 **Report (bwllaming/code CI runner ci02-03, 0.5.17).** One shared cache,
@@ -670,13 +767,15 @@ downloads are always sized: their size is their stat).
   and no unsized action or test taken by age. Then the soft pass ended
   either at `R_k ≤ B_up` or after every outside-window candidate (all
   sized, all taken by the complete walk too, since `R ≥ R_k > B` until
-  then), so `R ≥ R_k`; the ceiling's condition `R_k > 2 B_up` implies
-  `R > 2 B` — the complete collection applies it too — and its walk,
+  then), so `R ≥ R_k`. **Only an explicit size has a ceiling while sizing**
+  (`2S`, exact; the automatic free-space ceiling needs the complete size,
+  "The free-space ceiling" above): its condition `R_k > 2S` implies
+  `R > 2S` — the complete collection applies it too — and its walk,
   stopping at its first unsized candidate, removes a prefix of the
-  complete ceiling walk by the same argument. Pressure (`R_k > B_up`
-  after the soft pass) is set only on an exact run and cleared only by a
-  complete one; the blobs a removal unlinked are judged by the budget only
-  on an exact run (by age always).
+  complete ceiling walk by the same argument. Pressure (`R_k` above half
+  the ceiling after the soft pass) is set only on an exact run with a
+  known ceiling and cleared only by a complete one; the blobs a removal
+  unlinked are judged by the budget only on an exact run (by age always).
 * **A cut ceiling walk goes on.** When the ceiling applied and its walk was
   cut, the stamp says `trimming`: the next run, sizing further, continues
   down to the budget even if the known remainder is below the ceiling
