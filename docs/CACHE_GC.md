@@ -342,9 +342,10 @@ that command used — the outputs its user reads next: entries it published
 or (under pressure) hit have a mark after its start; the keys it hit while
 marks are coarse are kept in memory (8 bytes each) for its collection.
 
-**Pressure.** A collection that finds the cache above the budget after the
-soft pass (the window holds more than the budget) writes `gc/pressure`;
-one whose soft pass reaches the budget removes it. A command that starts
+**Pressure.** A collection that finds the cache above half the ceiling
+after the soft pass (for `2 × budget`: the window holds more than the
+budget; for the free-space ceiling: "The free-space ceiling" below) writes
+`gc/pressure`; a complete one that finds less removes it. A command that starts
 while it exists records its uses at **command resolution** (below), so the
 ceiling's least-recently-used order and its protection of running commands
 are exact to the command, not to the day.
