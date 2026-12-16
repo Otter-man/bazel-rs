@@ -428,6 +428,10 @@ execution. The mismatches, all explained in the receipt:
 | R1 stdout | client `RUNFILES_DIR` and the `--run_env==` variable survive | cleared | `--batch` puts the client environment over the run environment (RunCommand.java:320-327); native follows the client/server contract |
 | R6 `--norun` stdout | runs the target | does not | `--batch` ignores `should_exec` (BlazeRuntime.java:1137-1180) |
 
+The native rows ran without `--batch`; with it bazel-rs does both as
+genuine's batch mode does (docs/BAZELRC.md, "Batch mode";
+`tests/startup_batch.rs`).
+
 Unavailable: a genuine rules_shell `sh_binary` (and the test-target row, whose
 test toolchain needs rules_shell): the offline reference could not fetch
 `@@rules_shell+` (seeded repository-cache entries lacked the default canonical

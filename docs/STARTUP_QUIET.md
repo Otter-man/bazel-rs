@@ -8,7 +8,8 @@ and the command's own output, like Bazel 9.3:
   server's `UiEventHandler` then drops every event except ERROR, FATAL, STDOUT
   and STDERR (`UiEventHandler.java:538-545`) and draws no progress bar
   (`:1140`). `--quiet` never restarts the server. (Under `--batch` the client
-  does not pass it to the server: only the client's own messages go.)
+  does not pass it to the server: only the client's own messages go. bazel-rs
+  does the same: docs/BAZELRC.md, "Batch mode".)
 * **Dropped**: DEBUG events (`print()` in `.bzl`, BUILD, MODULE.bazel files,
   rule, aspect, transition, module extension and repository rule code), INFO
   events (with the output of a *successful* action or test bound to their

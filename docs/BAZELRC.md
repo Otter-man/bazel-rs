@@ -25,7 +25,8 @@ Command-level values override the startup default; see
   still accepted.
 * **Modelled startup options**: `--[no]system_rc`, `--[no]workspace_rc`,
   `--[no]home_rc`, `--[no]ignore_all_rc_files`, `--[no]quiet`
-  ([`STARTUP_QUIET.md`](STARTUP_QUIET.md)), `--bazelrc`, `--output_base`,
+  ([`STARTUP_QUIET.md`](STARTUP_QUIET.md)), `--[no]batch` ("Batch mode"
+  below), `--bazelrc`, `--output_base`,
   `--[no]experimental_remote_repo_contents_cache`, and, accepted without
   effect, `--host_jvm_args` (but `-DBAZEL_TRACK_SOURCE_DIRECTORIES=0`) and
   `--[no]windows_enable_symlinks` ([`RC_OPTIONS.md`](RC_OPTIONS.md), "Options
@@ -53,6 +54,57 @@ Command-level values override the startup default; see
   option keeps the physical line of its first byte.
 * `--ignore_all_rc_files` warns about ignored `--bazelrc`/explicit `--*_rc`
   values (`bazel_startup_options.cc:56-77`).
+
+### Batch mode
+
+`--[no]batch` (StartupOptions.batch, `startup_options.cc:120`; the last value
+wins, `startup` rc lines included) selects whether genuine's client starts a
+server or execs the server JVM for this one command (`blaze.cc:752-806`).
+bazel-rs never runs a server, so the command does what it does without the
+option, but for what genuine 9.3.1 does differently in batch mode (capture:
+`tests/fixtures/startup_batch/`, replayed by `tests/startup_batch.rs`):
+
+* In batch mode the JVM's stderr is the console, and the server JVM always
+  gets `-Xverify:none` (`blaze.cc:392`), which the bundled JDK reports:
+  `OpenJDK 64-Bit Server VM warning: Options -Xverify:none and -noverify were
+  deprecated in JDK 13 and will likely be removed in a future release.`
+  bazel-rs prints this line where genuine does: after the client's own
+  messages (the `--ignore_all_rc_files` warnings above, rc-file warnings),
+  before anything else the command prints, `--quiet` or not. A failure of
+  the client (an unknown or unsupported startup option, an unreadable rc
+  file) comes before it and prints no such line. Genuine has no deprecation
+  warning of its own for `--batch`.
+* `--quiet` stops at the client: the batch server prints everything
+  (the client sends `--quiet` only with a request to a running server,
+  `blaze.cc:2041`), so `--batch --quiet` prints like a loud command, except
+  for the client's own warnings, which `--quiet` still drops.
+* `run` (and `run` of a test): the batch server runs the target itself
+  (BlazeRuntime.batchMain, `BlazeRuntime.java:1137-1180`) and runs every
+  request it gets, so `--norun` runs the target too, after `Runnable command
+  line`; and RunCommand puts the whole client environment over the run
+  environment (`RunCommand.java:299-308`): a client value wins over
+  `--run_env` and the target's RunEnvironmentInfo, and a cleared variable
+  the client has (`RUNFILES_DIR`, `--run_env==NAME`) is back. The build event
+  protocol's exec request carries that environment. `--script_path` is
+  unchanged (its script holds the run environment in both modes). bazel-rs
+  still replaces itself with the target (genuine's batch server waits for
+  it as a child).
+* `shutdown` in batch mode first prints RunBatchMode's warning
+  (`blaze.cc:776-784`; a client message, dropped by `--quiet`):
+  `WARNING: Running command "shutdown" in batch mode.  Batch mode is
+  triggered` / `when not running Bazel within a workspace. …`.
+* `version`, `help`, `canonicalize-flags` and `dump`, which bazel-rs answers
+  before reading rc files, print the line when the command line's
+  `--[no]batch` says batch (a `startup --batch` rc line does not reach them).
+  Their stdout stays bazel-rs's own.
+* Not modelled (client lifecycle messages, like `Starting local Bazel
+  server…`): `Extracting Bazel installation...`, the `Running Bazel server
+  needs to be killed` warning when a server of the output base runs with
+  other startup options, and the batch mode genuine implies for `version`
+  and `help` outside a workspace.
+* `--[no]batch` is no part of the analysis snapshot key (like `--[no]quiet`,
+  docs/ANALYSIS_SNAPSHOT.md): a hit replays filtered by the command's own
+  verbosity.
 
 ## Server: groups, `--config` and notes
 

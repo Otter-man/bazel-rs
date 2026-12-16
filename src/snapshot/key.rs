@@ -459,14 +459,18 @@ pub fn test_hook() -> Option<String> {
 }
 
 /// Startup options that never change what a command computes: `--[no]quiet`
-/// (console only) and `--[no]experimental_remote_repo_contents_cache` (a
-/// repository it serves is published exactly as its rule's execution would
-/// publish it, crate::remote_repo_cache).
+/// and `--[no]batch` (console only: bazel-rs runs no server either way, and a
+/// replay is filtered by the command's own verbosity) and
+/// `--[no]experimental_remote_repo_contents_cache` (a repository it serves
+/// is published exactly as its rule's execution would publish it,
+/// crate::remote_repo_cache).
 fn console_or_cache_only(arg: &str) -> bool {
     matches!(
         arg,
         "--quiet"
             | "--noquiet"
+            | "--batch"
+            | "--nobatch"
             | "--experimental_remote_repo_contents_cache"
             | "--noexperimental_remote_repo_contents_cache"
     )
@@ -517,7 +521,14 @@ mod tests {
         let startup =
             |args: &[&str]| -> Vec<String> { args.iter().map(|a| a.to_string()).collect() };
         let base = key_of(&[], &["//..."]);
-        for args in [&["--quiet"][..], &["--noquiet"], &["--quiet", "--noquiet"]] {
+        for args in [
+            &["--quiet"][..],
+            &["--noquiet"],
+            &["--quiet", "--noquiet"],
+            &["--batch"],
+            &["--batch", "--quiet"],
+            &["--nobatch"],
+        ] {
             assert_eq!(key_with_startup(&startup(args), &[], &["//..."]), base);
         }
         assert_ne!(

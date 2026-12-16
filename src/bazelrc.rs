@@ -41,6 +41,23 @@ pub const SYSTEM_BAZELRC: &str = "/etc/bazel.bazelrc";
 /// The product name in client messages (StartupOptions::GetLowercaseProductName).
 const PRODUCT: &str = "bazel";
 
+/// The first line of a genuine Bazel 9.3.1 `--batch` command that does not
+/// come from its client: in batch mode the client execs the server JVM in
+/// its own process (RunBatchMode, blaze.cc:752-806), whose stderr is the
+/// console, and GetServerExeArgs always passes `-Xverify:none`
+/// (blaze.cc:392), which the bundled JDK reports as deprecated. A server
+/// started without `--batch` writes it to its `jvm.out` instead. bazel-rs
+/// prints it where genuine does: after the client's own messages (startup
+/// option warnings, the batch `shutdown` warning), before any other output
+/// of the command, whatever `--quiet` says (docs/BAZELRC.md, "Batch mode").
+pub const BATCH_JVM_WARNING: &str = "OpenJDK 64-Bit Server VM warning: Options -Xverify:none and -noverify were deprecated in JDK 13 and will likely be removed in a future release.";
+
+/// RunBatchMode's warning for `shutdown` (blaze.cc:776-784): the client's
+/// command arguments are never empty (its rc and terminal options are among
+/// them, option_processor.cc:731-744), so every batch `shutdown` prints it.
+/// A client message: dropped under `--quiet`.
+pub const BATCH_SHUTDOWN_WARNING: &str = "Running command \"shutdown\" in batch mode.  Batch mode is triggered\nwhen not running Bazel within a workspace. If you intend to shutdown an\nexisting Bazel server, run \"bazel shutdown\" from the directory where\nit was started.";
+
 /// Nullary startup flags (startup_options.cc:121-147, bazel_startup_options.cc:35-37).
 const NULLARY_STARTUP: &[&str] = &[
     "batch",
@@ -968,6 +985,9 @@ pub struct StartupState {
     pub ignore_all_rc_files: bool,
     /// `--[no]quiet` (crate::ui; the last value wins, rc files included).
     pub quiet: bool,
+    /// `--[no]batch` (the last value wins, rc files included): bazel-rs
+    /// never runs a server, so only the console changes ([`BATCH_JVM_WARNING`]).
+    pub batch: bool,
     /// Last rc/command-line value, resolved against the client cwd by the CLI.
     pub output_base: Option<String>,
     /// `--[no]experimental_remote_repo_contents_cache` (RemoteStartupOptions;
@@ -990,7 +1010,7 @@ fn jvm_property<'a>(arg: &'a str, name: &str) -> Option<&'a str> {
 
 /// StartupOptions::ProcessArgs (startup_options.cc:419-445) over the rc
 /// `startup` and `startup:linux` options (option_processor.cc:603-656) and
-/// the command line. The rc-file flags, quiet mode and output base are modelled; every other valid
+/// the command line. The rc-file flags, quiet and batch mode and output base are modelled; every other valid
 /// startup option is an explicit failure naming where it came from. On a
 /// failure, `provenance` receives the client's
 /// PrintStartupOptionsProvenanceMessage lines for the flags processed so far
@@ -1074,7 +1094,7 @@ fn process_startup_flags(
                 "unsupported startup option {arg:?} from rc file {file}:{line}; startup options are never silently ignored"
             ),
             None => format!(
-                "unsupported startup option {arg:?}; the native client models only --[no]system_rc, --[no]workspace_rc, --[no]home_rc, --ignore_all_rc_files, --[no]quiet, --[no]experimental_remote_repo_contents_cache, --[no]windows_enable_symlinks, --host_jvm_args, --bazelrc and --output_base"
+                "unsupported startup option {arg:?}; the native client models only --[no]system_rc, --[no]workspace_rc, --[no]home_rc, --ignore_all_rc_files, --[no]quiet, --[no]batch, --[no]experimental_remote_repo_contents_cache, --[no]windows_enable_symlinks, --host_jvm_args, --bazelrc and --output_base"
             ),
         };
         if check_valid_nullary(arg)? {
@@ -1086,6 +1106,9 @@ fn process_startup_flags(
             match key {
                 "ignore_all_rc_files" => state.ignore_all_rc_files = enabled,
                 "quiet" => state.quiet = enabled,
+                // StartupOptions.batch (startup_options.cc:120): no server
+                // either way natively; the console differs (BATCH_JVM_WARNING).
+                "batch" => state.batch = enabled,
                 "experimental_remote_repo_contents_cache" => {
                     state.remote_repo_contents_cache = enabled;
                 }
@@ -2257,6 +2280,45 @@ mod tests {
             "--experimental_remote_repo_contents_cache",
             "--noexperimental_remote_repo_contents_cache"
         ]));
+    }
+
+    #[test]
+    fn batch_is_a_startup_option_of_rc_files_and_the_command_line() {
+        let rc = RcFile {
+            canonical_source_paths: vec!["/w/.bazelrc".into()],
+            options: vec![RcOption {
+                command: "startup".into(),
+                option: "--batch".into(),
+                source: "/w/.bazelrc".into(),
+                line: 1,
+            }],
+        };
+        let batch = |rc_files: &[RcFile], startup: &[&str]| {
+            let line = CommandLine {
+                startup_args: startup.iter().map(|arg| arg.to_string()).collect(),
+                ..CommandLine::default()
+            };
+            let (mut warnings, mut provenance) = (Vec::new(), Vec::new());
+            let state =
+                process_startup_options(rc_files, &line, &mut warnings, &mut provenance).unwrap();
+            assert!(warnings.is_empty() && provenance.is_empty());
+            state.batch
+        };
+        assert!(!batch(&[], &[]));
+        assert!(batch(&[], &["--batch"]));
+        assert!(!batch(&[], &["--batch", "--nobatch"]));
+        let rc = std::slice::from_ref(&rc);
+        assert!(batch(rc, &[]));
+        assert!(!batch(rc, &["--nobatch"]));
+        // Other server-only flags stay explicit failures.
+        let line = CommandLine {
+            startup_args: vec!["--batch_cpu_scheduling".into()],
+            ..CommandLine::default()
+        };
+        let error =
+            process_startup_options(&[], &line, &mut Vec::new(), &mut Vec::new()).unwrap_err();
+        assert!(error.contains("--[no]batch,"), "{error}");
+        assert!(error.starts_with("unsupported startup option \"--batch_cpu_scheduling\""));
     }
 
     #[test]

@@ -404,8 +404,8 @@ fn startup_options_in_rc_files() {
     );
     ws.file(".bazelrc", "");
     assert!(
-        ws.failed(&["--batch"], &["build", ":ok"])
-            .contains("unsupported startup option \"--batch\"")
+        ws.failed(&["--batch_cpu_scheduling"], &["build", ":ok"])
+            .contains("unsupported startup option \"--batch_cpu_scheduling\"")
     );
     let output = ws.run_with(&["--ignore_all_rc_files", "--bazelrc=x"], &["query", ":ok"]);
     assert!(output.status.success(), "{}", stderr(&output));

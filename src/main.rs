@@ -152,7 +152,9 @@ fn run() -> Result<(), String> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     bazel_rs::perf_mark("main.start");
-    let mut line = bazelrc::split_command_line(args)?;
+    // A malformed startup option is the client's BAD_ARGV (exit 2, like an
+    // rc-file one: blaze.cc:1275).
+    let mut line = bazelrc::split_command_line(args).map_err(bazel_rs::exit_code::command_line)?;
     // Genuine canonicalizes its output base (blaze.cc:1317); on macOS the
     // usual temporary roots are symlinks (/tmp, /var -> /private/...), which
     // the caches' no-symlink checks refuse (crate::platform).
@@ -164,6 +166,14 @@ fn run() -> Result<(), String> {
     let cache = line.cache_dir.clone().map(PathBuf::from);
     let command = line.command.clone().unwrap_or_else(|| "help".into());
     let rest = line.command_args.clone();
+    // Commands genuine runs on its server that answer here, before the rc
+    // files are read (the native `--version` is a client answer in both).
+    if matches!(
+        command.as_str(),
+        "help" | "version" | "canonicalize-flags" | "dump"
+    ) {
+        batch_command_line(&line);
+    }
     match command.as_str() {
         // HelpCommand (crate::help); the native notes are `help native`.
         "help" | "--help" | "-h" => match bazel_rs::help::render(&rest, HELP) {
@@ -4101,9 +4111,11 @@ fn run_tail(
         "bazel-rs: {prefix} command line: {}",
         line.pretty(options.omit_run_args)
     );
-    if !options.run {
+    let batch_environment = batch_run_environment(&line.environment, &client_env);
+    if !options.run && batch_environment.is_none() {
         return Ok(());
     }
+    let environment = batch_environment.as_ref().unwrap_or(&line.environment);
     // The client's ExecuteRunRequest (src/main/cpp/blaze.cc:2167-2195):
     // clear, then set the environment, change directory and exec.
     let argv = line.argv(&options.shell);
@@ -4112,15 +4124,14 @@ fn run_tail(
     for name in &line.clear {
         process.env_remove(name);
     }
-    process.envs(&line.environment);
+    process.envs(environment);
     process.current_dir(&line.working_directory);
     // The build event files end before the target runs, with the command
     // the client executes (ExecRequestConstructed), like Bazel's.
     bazel_rs::bep::exec_request(bazel_rs::bep::ExecRequest {
         working_directory: PathBuf::from(&line.working_directory),
         argv: argv.iter().map(std::ffi::OsString::from).collect(),
-        environment: line
-            .environment
+        environment: environment
             .iter()
             .map(|(name, value)| (name.into(), value.into()))
             .collect(),
@@ -5056,9 +5067,11 @@ fn run_test(context: RunTest<'_>) -> Result<(), String> {
     bazel_rs::progress::finish(0);
     let prefix = if options.run { "Running" } else { "Runnable" };
     bazel_rs::note!("bazel-rs: {prefix} command line: {pretty}");
-    if !options.run {
+    let batch_environment = batch_run_environment(&environment, &client_env);
+    if !options.run && batch_environment.is_none() {
         return Ok(());
     }
+    let environment = batch_environment.unwrap_or(environment);
     let mut process = std::process::Command::new(&options.shell);
     process.args(["-c", &command]);
     for name in ENV_TO_CLEAR {
@@ -6463,6 +6476,12 @@ fn evaluate_rc(
     for warning in warnings {
         warn(&warning);
     }
+    if startup.batch {
+        if command == "shutdown" {
+            warn(bazelrc::BATCH_SHUTDOWN_WARNING);
+        }
+        batch_server_started();
+    }
     let blazerc = bazelrc::blazerc_options(&env, &rc_files);
     Ok(bazelrc::expand(
         command,
@@ -6470,6 +6489,50 @@ fn evaluate_rc(
         &line.command_args,
         "linux",
     ))
+}
+
+/// What a `--batch` command shows when genuine's client would exec the
+/// server JVM (bazelrc::BATCH_JVM_WARNING). The batch server is never quiet:
+/// the client sends `--quiet` only with a request to a running server
+/// (blaze.cc:2041), so from here on the command prints like a loud one
+/// (docs/STARTUP_QUIET.md).
+fn batch_server_started() {
+    eprintln!("{}", bazelrc::BATCH_JVM_WARNING);
+    bazel_rs::ui::set_quiet(false);
+    BATCH.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the command runs in genuine's batch mode (`batch_server_started`).
+static BATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What `run` executes in batch mode, where genuine's server runs the
+/// target itself (BlazeRuntime.batchMain, BlazeRuntime.java:1137-1180)
+/// instead of handing it to the client: it runs every request it gets, so
+/// `--norun` runs the target too (after `Runnable command line`), and
+/// RunCommand puts the whole client environment over the run environment
+/// (RunCommand.java:299-308), so a client value wins over `--run_env` and
+/// the target's RunEnvironmentInfo, and a cleared variable the client has
+/// (RUNFILES_DIR, `--run_env==NAME`) is back. `None` where the client's
+/// contract holds: the run environment as computed.
+fn batch_run_environment(
+    environment: &std::collections::BTreeMap<String, String>,
+    client_env: &std::collections::BTreeMap<String, String>,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    if !BATCH.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let mut environment = environment.clone();
+    environment.extend(client_env.iter().map(|(n, v)| (n.clone(), v.clone())));
+    Some(environment)
+}
+
+/// `batch_server_started` for the commands that answer before the rc files
+/// are read (`version`, `help`, `canonicalize-flags`, `dump`): the command
+/// line's `--[no]batch` decides.
+fn batch_command_line(line: &bazelrc::CommandLine) {
+    if bazelrc::search_nullary(&line.startup_args, "batch", false) {
+        batch_server_started();
+    }
 }
 
 /// An option error: the rc notes containing the invalid argument and the
