@@ -1,0 +1,6 @@
+load(":defs.bzl", "ext_tool")
+
+ext_tool(
+    name = "tool",
+    visibility = ["//visibility:public"],
+)

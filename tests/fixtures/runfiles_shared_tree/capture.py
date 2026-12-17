@@ -4,17 +4,22 @@
 Usage: capture.py --bazel /path/to/bazel-9.3.1 --scratch DIR > reference_receipt.json
 
 B101 (docs/RUNFILES_SHARED_TREE.md): a fresh copy of workspace/ is built
-(`//pkg:all`, so `other.txt` exists without being a runfile), then
-`run //pkg:link_tool` (an executable that is a symlink output, sh_binary's
-shape), `run //pkg:gen_tool` (a generated executable) and `run //pkg:lookup`
-(starts link_tool through its MANIFEST line, as a manifest-based runfiles
-library does). pkg/probe.sh prints its `$0`, `readlink -f "$0"` and what it
-finds beside `dirname BASH_SOURCE` and beside `dirname readlink -f $0`. The
-receipt keeps those lines and the runfiles manifests of the three
-executables, with the execution root (`<output_base>/execroot/_main`) as
-`<EXECROOT>` and the workspace as `<WS>`. One private output user root,
-HOME and TMPDIR (`env -i`), `--batch`, no rc files.
-tests/runfiles_shared_tree.rs replays it natively.
+(`//pkg:all`, so `other.txt` exists without being a runfile), then each run
+of RUNS: `//pkg:link_tool` (an executable that is a symlink output,
+sh_binary's shape), `//pkg:gen_tool` (a generated executable),
+`//pkg:lookup` (starts link_tool through its MANIFEST line, as a
+manifest-based runfiles library does), `//pkg:extra_tool` (a root symlink
+and data built in the exec configuration), the generated file target
+`//pkg:gen_script.sh` (no runfiles), `//pkg:gen_tool` under
+`--run_under=//pkg:runner`, `//pkg:execroot` (prints BUILD_EXECROOT) and
+`@ext//:tool` (another repository's executable: the empty `_main/.runfile`).
+pkg/probe.sh prints its `$0`, `readlink -f "$0"` and what it finds beside
+`dirname BASH_SOURCE` and beside `dirname readlink -f $0`. The receipt keeps
+those lines and the runfiles manifests of MANIFESTS (exec paths below
+`bazel-out/k8-fastbuild/bin`), with the execution root
+(`<output_base>/execroot/_main`) as `<EXECROOT>` and the workspace as
+`<WS>`. One private output user root, HOME and TMPDIR (`env -i`), `--batch`,
+no rc files; use a fresh --scratch. tests/runfiles_shared_tree.rs replays it.
 """
 
 import argparse
@@ -26,8 +31,34 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-RUNS = ['link_tool', 'gen_tool', 'lookup']
-MANIFESTS = ['link_tool', 'gen_tool', 'lookup']
+# (row, run arguments)
+RUNS = [
+    ('link_tool', ['//pkg:link_tool']),
+    ('gen_tool', ['//pkg:gen_tool']),
+    ('lookup', ['//pkg:lookup']),
+    ('extra_tool', ['//pkg:extra_tool']),
+    ('gen_script_file', ['//pkg:gen_script.sh']),
+    ('run_under', ['--run_under=//pkg:runner', '//pkg:gen_tool']),
+    ('execroot', ['//pkg:execroot']),
+    ('ext_tool', ['@ext//:tool']),
+]
+MANIFESTS = [
+    'pkg/link_tool.runfiles_manifest',
+    'pkg/gen_tool.runfiles_manifest',
+    'pkg/lookup.runfiles_manifest',
+    'pkg/extra_tool.runfiles_manifest',
+    'external/ext+/tool.runfiles_manifest',
+]
+
+
+def remove(path):
+    """rmtree of a scratch whose output trees are read-only directories."""
+    for root, dirs, _ in os.walk(path):
+        for name in dirs:
+            child = os.path.join(root, name)
+            if not os.path.islink(child):
+                os.chmod(child, 0o755)
+    shutil.rmtree(path)
 
 
 def sha256(path):
@@ -42,7 +73,7 @@ def main():
     args = parser.parse_args()
     scratch = os.path.abspath(args.scratch)
     if os.path.exists(scratch):
-        shutil.rmtree(scratch)
+        remove(scratch)
     ws = os.path.join(scratch, 'ws')
     shutil.copytree(os.path.join(HERE, 'workspace'), ws, symlinks=True)
     root, home, tmp = (os.path.join(scratch, name) for name in ('root', 'home', 'tmp'))
@@ -69,19 +100,20 @@ def main():
         return text.replace(execroot, '<EXECROOT>').replace(ws, '<WS>')
 
     runs = {}
-    for name in RUNS:
-        result = bazel('run', '--lockfile_mode=off', '//pkg:' + name)
-        runs[name] = {'exit_code': result.returncode, 'stdout': normalize(result.stdout)}
+    for name, run_args in RUNS:
+        result = bazel('run', '--lockfile_mode=off', *run_args)
+        runs[name] = {'args': run_args, 'exit_code': result.returncode,
+                      'stdout': normalize(result.stdout)}
     manifests = {}
     for name in MANIFESTS:
-        path = os.path.join(execroot, 'bazel-out/k8-fastbuild/bin/pkg', name + '.runfiles_manifest')
+        path = os.path.join(execroot, 'bazel-out/k8-fastbuild/bin', name)
         with open(path, encoding='utf-8') as f:
             manifests[name] = normalize(f.read())
     bazel('shutdown')
     real = os.path.realpath(args.bazel)
     receipt = {
-        'schema': 'runfiles-shared-tree-reference-receipt/v1',
-        'purpose': 'Genuine Bazel 9.3.1: what run, a manifest lookup and readlink -f find beside the paths they resolve, and the runfiles manifests (B101), replayed by tests/runfiles_shared_tree.rs.',
+        'schema': 'runfiles-shared-tree-reference-receipt/v2',
+        'purpose': 'Genuine Bazel 9.3.1: what run (also of a file target and under --run_under), a manifest lookup and readlink -f find beside the paths they resolve, BUILD_EXECROOT, and the runfiles manifests (sources, generated files, a tree artifact, a root symlink, exec-configuration data, the empty _main/.runfile) (B101), replayed by tests/runfiles_shared_tree.rs.',
         'reference': {
             'binary': os.path.basename(real),
             'sha256': sha256(real),

@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 include!("support/explicit_modules.rs");
+include!("support/module_archives.rs");
 
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/runfiles_shared_tree")
@@ -73,12 +74,29 @@ impl Workspace {
     }
 
     fn command(&self, cache: &Path, args: &[&str]) -> Command {
+        self.command_in(cache, &with_explicit_modules(args))
+    }
+
+    /// The default profile (the built-in modules, from the offline fixture
+    /// registry and the seeded archives): exec-configuration data needs
+    /// `@bazel_tools`' host platform.
+    fn builtin(&self, cache: &Path, args: &[&str]) -> Output {
+        seed_module_archives(cache, TOOLCHAIN_CLOSURE_ARCHIVES);
+        let mut args = with_builtin_registry(args);
+        args.push("--repository_disable_download".to_owned());
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = self.command_in(cache, &args).output().unwrap();
+        assert_ne!(output.status.code(), Some(124), "timed out: {args:?}");
+        output
+    }
+
+    fn command_in(&self, cache: &Path, args: &[&str]) -> Command {
         let mut command = Command::new(TIMEOUT);
         command
             .args(["--kill-after=5s", "600s", env!("CARGO_BIN_EXE_bazel-rs")])
             .args(["--ignore_all_rc_files"])
             .arg(format!("--cache-dir={}", cache.display()))
-            .args(with_explicit_modules(args))
+            .args(args)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.home)
@@ -117,24 +135,34 @@ fn runs_and_manifests_match_genuine() {
     .unwrap();
     let ws = Workspace::new();
     let cache = ws.tmp.join("cache");
-    ws.ok(&cache, &["build", "--lockfile_mode=off", "//pkg:all"]);
+    let build = ws.builtin(&cache, &["build", "--lockfile_mode=off", "//pkg:all"]);
+    assert!(build.status.success(), "{}", stderr(&build));
     let x = ws.execution_root(&cache);
     let normalize = |text: &str| {
         text.replace(&x.display().to_string(), "<EXECROOT>")
             .replace(&ws.ws.display().to_string(), "<WS>")
     };
     let mut failures = Vec::new();
+    assert_eq!(
+        receipt["schema"],
+        "runfiles-shared-tree-reference-receipt/v2"
+    );
     for (name, expected) in receipt["runs"].as_object().unwrap() {
-        let output = ws.run(
-            &cache,
-            &["run", "--lockfile_mode=off", &format!("//pkg:{name}")],
+        let mut args = vec!["run", "--lockfile_mode=off"];
+        args.extend(
+            expected["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|arg| arg.as_str().unwrap()),
         );
+        let output = ws.builtin(&cache, &args);
         let stdout = normalize(&String::from_utf8_lossy(&output.stdout));
         if output.status.code() != expected["exit_code"].as_i64().map(|code| code as i32)
             || stdout != expected["stdout"].as_str().unwrap()
         {
             failures.push(format!(
-                "run //pkg:{name}: exit {:?}\n  genuine:\n{}\n  native:\n{stdout}\n{}",
+                "run {name}: exit {:?}\n  genuine:\n{}\n  native:\n{stdout}\n{}",
                 output.status.code(),
                 expected["stdout"].as_str().unwrap(),
                 stderr(&output)
@@ -142,13 +170,11 @@ fn runs_and_manifests_match_genuine() {
         }
     }
     for (name, expected) in receipt["manifests"].as_object().unwrap() {
-        let path = x.join(format!(
-            "bazel-out/k8-fastbuild/bin/pkg/{name}.runfiles_manifest"
-        ));
+        let path = x.join("bazel-out/k8-fastbuild/bin").join(name);
         let text = normalize(&fs::read_to_string(&path).unwrap());
         if text != expected.as_str().unwrap() {
             failures.push(format!(
-                "{name}.runfiles_manifest:\n  genuine:\n{}\n  native:\n{text}",
+                "{name}:\n  genuine:\n{}\n  native:\n{text}",
                 expected.as_str().unwrap()
             ));
         }
@@ -351,6 +377,52 @@ fn a_run_never_starts_another_commands_program() {
         ws.ok(&cache, &["run", "--action_env=V=one", "//conc:tool"]),
         "one\n"
     );
+}
+
+const NESTED: &str = r#"#!/bin/bash
+# A program that builds in its own workspace while `run` started it.
+cd "$BUILD_WORKSPACE_DIRECTORY" || exit 1
+"$NESTED_BAZEL_RS" --ignore_all_rc_files --cache-dir="$NESTED_CACHE" build --experimental-builtin-modules=false //pkg:plain > nested.log 2>&1 && echo nested-build-ok
+"#;
+
+/// A program started by `run` that runs `bazel-rs build` in the same
+/// workspace: the publication lock was released by the exec (and the output
+/// base and cache locks are shared), so the nested build neither waits nor
+/// hangs.
+#[test]
+fn a_run_program_can_build_in_its_own_workspace() {
+    let ws = Workspace::new();
+    conc(&ws);
+    ws.file("conc/nested.sh", NESTED);
+    ws.file(
+        "conc/BUILD.bazel",
+        &format!("{CONC_BUILD}\ngen_exe(name = \"nested\", src = \"nested.sh\")\n"),
+    );
+    let cache = ws.tmp.join("cache");
+    let output = Command::new(TIMEOUT)
+        .args(["--kill-after=5s", "120s", env!("CARGO_BIN_EXE_bazel-rs")])
+        .args(["--ignore_all_rc_files"])
+        .arg(format!("--cache-dir={}", cache.display()))
+        .args(with_explicit_modules(&["run", "//conc:nested"]))
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &ws.home)
+        .env("TMPDIR", &ws.tmp)
+        .env("BAZEL_RS_MAX_MEMORY_MB", "4096")
+        .env("NESTED_BAZEL_RS", env!("CARGO_BIN_EXE_bazel-rs"))
+        .env("NESTED_CACHE", &cache)
+        .current_dir(&ws.ws)
+        .output()
+        .unwrap();
+    assert_ne!(output.status.code(), Some(124), "the nested build hung");
+    let log = fs::read_to_string(ws.ws.join("nested.log")).unwrap_or_default();
+    assert!(output.status.success(), "{}\n{log}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "nested-build-ok\n",
+        "{log}"
+    );
+    assert!(!log.contains("waiting for another command"), "{log}");
 }
 
 /// `clean` empties the output tree; the next `run` publishes it again (its

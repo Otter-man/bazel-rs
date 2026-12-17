@@ -1,0 +1,2 @@
+#!/bin/sh
+echo "BUILD_EXECROOT=$BUILD_EXECROOT"

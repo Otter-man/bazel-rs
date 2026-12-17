@@ -44,3 +44,23 @@ _ATTRS = {
 
 link_exe = rule(implementation = _link_exe, executable = True, attrs = _ATTRS)
 gen_exe = rule(implementation = _gen_exe, executable = True, attrs = _ATTRS)
+
+# Runfiles of other kinds: a root symlink and data built in the exec
+# configuration.
+def _extra_exe(ctx):
+    exe = ctx.actions.declare_file(ctx.label.name)
+    ctx.actions.expand_template(template = ctx.file.src, output = exe, substitutions = {}, is_executable = True)
+    runfiles = ctx.runfiles(
+        files = ctx.files.data + ctx.files.exec_data + ctx.files.src + [exe],
+        root_symlinks = {"rootlink.txt": ctx.file.root_link},
+    )
+    for dep in ctx.attr.data:
+        runfiles = runfiles.merge(dep[DefaultInfo].default_runfiles)
+    return [DefaultInfo(executable = exe, runfiles = runfiles)]
+
+extra_exe = rule(implementation = _extra_exe, executable = True, attrs = {
+    "src": attr.label(allow_single_file = True),
+    "data": attr.label_list(allow_files = True),
+    "exec_data": attr.label_list(allow_files = True, cfg = "exec"),
+    "root_link": attr.label(allow_single_file = True),
+})
