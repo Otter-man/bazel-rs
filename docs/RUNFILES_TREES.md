@@ -388,9 +388,11 @@ work is a symlink per published runfile and the post-run source check).
   `<exe>.repo_mapping` are beside it), or the tree entry's executable
   sibling when the output tree cannot serve it (a hardlink that fell back to
   a symlink: an `--output_base` on another file system, where B101 is not
-  fixed), or the file target's path. Right before it execs, `run` links its outputs into the
-  output tree again under the tree's publication lock and keeps the lock
-  until the exec (docs/INFO.md). `--run_under=COMMAND-PREFIX` is put in front as
+  fixed), or the file target's path. Right before it execs, `run` links its
+  outputs into the output tree again under the tree's publication lock,
+  checks that the tree holds its executable and runfiles (else it fails
+  rather than start another command's program) and keeps the lock until
+  the exec (docs/INFO.md). `--run_under=COMMAND-PREFIX` is put in front as
   given; a label (LabelRunUnder, `--run_under=//pkg:runner OPTIONS`) is
   built too, in the target configuration with its runfiles tree
   (RunCommand.runBuild/ensureRunfilesBuilt; it must be executable:
