@@ -455,12 +455,15 @@ output base throughout.
 
 * Does anything consume manifest targets inside the graph (an action that
   takes `<exe>.runfiles_manifest` as an input and opens its targets)? None
-  known; (a) gives such a reader the previous build's X. Phase 1 adds a
-  debug-only audit to the corpus run: actions whose inputs include a
-  runfiles manifest.
+  found (phase 1's audit, `BAZEL_RS_AUDIT_MANIFEST_READERS=1`, "Phase 1 as
+  implemented"); such a reader would get the previous build's X. The ~/code
+  canary and the next corpus run should keep the audit on.
 * How large is the per-worktree cost of trees without source files after
-  (a)? Measure on ~/code (trees with no `<WS>` line in their manifest).
-* Long-running `run` programs (~/code keeps `k9s`, telepresence) today run
-  from immutable entries; with (a) a later build in the same workspace can
-  change their runfiles in place, as with genuine. Worth a line in the
+  phase 1b? Measure on ~/code (trees with no `<WS>` line in their manifest).
+  Phase 1 makes every manifest per worktree (on examples-frontend: 46
+  manifests, re-executed once per new worktree).
+* Long-running `run` programs (~/code keeps `k9s`, telepresence) used to
+  start from immutable entries; since phase 1 they start in the output tree,
+  so a later build of the same workspace can change what they open next by
+  path, as with genuine (open files keep their inode). Worth a line in the
   release notes.
