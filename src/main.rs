@@ -4146,6 +4146,7 @@ fn run_tail(
     let outputs = run_outputs(&target, run_under_target.as_ref());
     let pause = run_pause_hook();
     pause_at(pause.as_deref(), "waiting", "go");
+    bazel_rs::perf_mark("run.relink");
     let (published, _publication) =
         bazel_rs::output_tree::publish_for_run(cache, outputs.iter().map(PathBuf::as_path));
     if let Some(error) = published.error {
@@ -4154,6 +4155,7 @@ fn run_tail(
         );
     }
     pause_at(pause.as_deref(), "locked", "release");
+    bazel_rs::perf_mark("run.exec");
     let error = bazel_rs::spawn_lock::exec(&mut process);
     Err(format!("cannot execute {}: {error}", argv[0]))
 }
