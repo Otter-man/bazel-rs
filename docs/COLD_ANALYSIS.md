@@ -1129,7 +1129,7 @@ kept, fresh workspace copies, alternating):
 | project | main (s; CPU s; MB) | branch (s; CPU s; MB) |
 |---|---|---|
 | rules_py, 4 rounds | 22.19 (21.57–22.77); 147.7; 3,767 | 21.57 (20.91–22.36); 149.4; 3,768 |
-| OpenROAD, 10 rounds without a stall | 18.15 (17.55–18.86); 185.7; 3,746 | 17.80 (16.85–18.66); 182.0; 3,720 |
+| OpenROAD, 10 rounds without a stall | 18.15 (17.55–18.86); 185.7; 3,748 | 17.80 (16.85–18.66); 182.4; 3,705 |
 | rules_python-bzlmod, 3 rounds | 13.64 (12.84–13.69); 43.7; 2,560 | 12.68 (12.63–12.74); 41.1; 2,561 |
 
 On rules_py the 175,636-entry walk takes 5.0 s instead of 6.1 s. Its
