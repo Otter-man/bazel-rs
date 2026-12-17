@@ -699,9 +699,10 @@ def list_outputs(root, max_depth=48):
 
 # A generated file's manifest target: genuine names it below its execution
 # root (`<output_base>/execroot/_main/bazel-out/...`), bazel-rs since B101
-# below its own (`<state>/execroot/_main/bazel-out/...`), older bazel-rs
-# binaries below the producer's action entry (`actions/<key>/outputs/...`).
-GENERATED_TARGET_RE = re.compile(r"(?:/execroot/_main/|/actions/[0-9a-f]{64}/outputs/)(bazel-out/.*)$")
+# below its own (`<state>/execroot/_main/bazel-out/...`). An action entry
+# (`actions/<key>/outputs/...`, bazel-rs before B101) is no such target and
+# so a difference: the comparison catches a regression to it.
+GENERATED_TARGET_RE = re.compile(r"/execroot/_main/(bazel-out/.*)$")
 
 
 def normalize_manifest(data):

@@ -91,7 +91,8 @@ files and runfiles may use them (N23a failed explicitly).
   genuine's lines but for the output base). The manifest key frames those
   targets (`runfiles-manifest-x1`), not the producers' entries: a manifest
   changes only with its mapping, and it is per workspace (the targets name
-  its state directory).
+  its state directory) — and so is every tree, whose key frames its
+  manifest's entry.
 * `<exe>.repo_mapping` (RepoMappingManifestAction.newDeterministicWriter,
   :191-278): `source,apparent,target` lines for the repositories of the
   packages the target transitively depends on, sorted by canonical name,

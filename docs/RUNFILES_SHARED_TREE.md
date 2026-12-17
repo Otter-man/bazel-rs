@@ -116,9 +116,10 @@ root) already behave.
   `<test execroot>/<exec path>`; no MANIFEST. Not affected by B101.
 * **Tools in actions**: their runfiles are staged from the mapping (never
   the tree or the MANIFEST). Not affected.
-* **Worktrees**: actions are shared; manifests and trees with a source file
-  are per worktree already (their keys hold the workspace path; on ~/code 3
-  of 689 oauth2token actions miss in a new worktree, docs/WORKTREES.md).
+* **Worktrees** (before B101): actions are shared; manifests and trees with
+  a source file are per worktree (their keys hold the workspace path; on
+  ~/code 3 of 689 oauth2token actions miss in a new worktree,
+  docs/WORKTREES.md). Since phase 1 every manifest and tree is.
 * **GC soundness** (docs/CACHE_GC.md "Soundness" 2) relies on runfiles
   transforms framing their producers' entry paths: a hit's links name
   entries the same command checked and marked.
@@ -320,8 +321,9 @@ branch `b101-phase1`, see "Phase 1 as implemented" below):
    producers' entries: a manifest changes only with its mapping. A failed
    producer under `--keep_going` (B50) is already named at its X path by the
    scheduler: the same rule. The key frames X, which holds the state
-   directory, so a manifest can never name another workspace's tree;
-   manifests are per worktree (accepted).
+   directory, so a manifest can never name another workspace's tree; every
+   manifest is per worktree, and so is every tree, whose key frames the
+   manifest's entry path (accepted).
 2. `run`: executable, runfiles directory and `BUILD_EXECROOT` in X — also
    for a target without runfiles (today: the entry, and the cache as
    `BUILD_EXECROOT`) and for a `--run_under=//label` runner. When X does not
@@ -458,10 +460,11 @@ output base throughout.
   found (phase 1's audit, `BAZEL_RS_AUDIT_MANIFEST_READERS=1`, "Phase 1 as
   implemented"); such a reader would get the previous build's X. The ~/code
   canary and the next corpus run should keep the audit on.
-* How large is the per-worktree cost of trees without source files after
-  phase 1b? Measure on ~/code (trees with no `<WS>` line in their manifest).
-  Phase 1 makes every manifest per worktree (on examples-frontend: 46
-  manifests, re-executed once per new worktree).
+* The per-worktree cost: since phase 1 every manifest and every tree is
+  per worktree (a tree's key frames its per-worktree manifest's entry), not
+  only those with a source path; on examples-frontend a new worktree runs
+  46 manifests and 46 trees once. Phase 1b keeps that (its tree links name
+  the worktree's output tree). Measure the tree share on ~/code.
 * Long-running `run` programs (~/code keeps `k9s`, telepresence) used to
   start from immutable entries; since phase 1 they start in the output tree,
   so a later build of the same workspace can change what they open next by

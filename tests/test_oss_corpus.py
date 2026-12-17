@@ -136,7 +136,8 @@ class ParseTests(unittest.TestCase):
                  b"_main/s /r/ws/s\n"
                  b"_main/x /r/cache/actions/" + key2.encode() + b"/outputs/bazel-out/k8-fastbuild/bin/x\n")
         self.assertEqual(oc.normalize_manifest(genuine), oc.normalize_manifest(native))
-        self.assertEqual(oc.normalize_manifest(genuine), oc.normalize_manifest(older))
+        # Targets in action entries (bazel-rs before B101): a difference.
+        self.assertNotEqual(oc.normalize_manifest(genuine), oc.normalize_manifest(older))
         # Another exec path, another runfiles path: different.
         moved = native.replace(b"bin/x\n", b"bin/y\n")
         self.assertNotEqual(oc.normalize_manifest(genuine), oc.normalize_manifest(moved))
