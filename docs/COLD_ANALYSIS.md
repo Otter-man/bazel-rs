@@ -1122,3 +1122,45 @@ run stalled 2 s with every core idle: the coordinator waited in
 again at each new workspace path. That stall explains part of OpenROAD's
 17–23 s spread. Changes 1 and 2 only shorten its cursor (its replay is
 0.8 s).
+
+**Measured** (non-LTO builds of main and the branch, the filled store
+kept, fresh workspace copies, alternating):
+
+| project | main (s; CPU s; MB) | branch (s; CPU s; MB) |
+|---|---|---|
+| rules_py, 4 rounds | 22.19 (21.57–22.77); 147.7; 3,767 | 21.57 (20.91–22.36); 149.4; 3,768 |
+| OpenROAD, 10 rounds without a stall | 18.15 (17.55–18.86); 185.7; 3,746 | 17.80 (16.85–18.66); 182.0; 3,720 |
+| rules_python-bzlmod, 3 rounds | 13.64 (12.84–13.69); 43.7; 2,560 | 12.68 (12.63–12.74); 41.1; 2,561 |
+
+On rules_py the 175,636-entry walk takes 5.0 s instead of 6.1 s. Its
+replay region drops from 1,056 to ~600 ms and `flush_delegations` from 680
+to 14 ms. The claim waits grow from 2.6 to 2.7 s. On OpenROAD the walk
+takes 5.9–6.2 s instead of 6.3–6.8 s.
+
+OpenROAD's wall time is bimodal: runs take ~18 s or ~22.5–23 s. In a slow
+run the eval timeline shows every core idle for ~2.7 s around 1–3 s, while
+`RegToolchains` waits ~2.8 s on a node: the pycross toolchain repository,
+whose `rules_pycross_internal` venv is created again at each new workspace
+path. Both binaries hit it in the same runs (ab3 r6: 23.26 and 23.12 s).
+Earlier rounds without a timeline counted these runs as host noise.
+
+Identity: at one fixed workspace path, after a warm-up run, main and the
+branch agree on stdout, the action dump, the rest of stderr and the
+recorded observations (stat keys normalized):
+
+- rules_py `//...`: 3,309,792 dump lines, 78,083 observations;
+- OpenROAD `//...` (no dump): 243,681 observations;
+- OpenROAD `//:openroad`: 17,564,595 dump lines;
+- rules_python-bzlmod: 282,643 dump lines.
+
+The incremental-analysis index (`BAZEL_RS_SNAPSHOT_INDEX_DUMP`, snapshot
+mode `on`, the path's snapshots removed before each run) is byte-identical
+in the order main, branch, main, branch: 494,577,936 bytes for rules_py and
+230,346,439 for OpenROAD.
+
+What remains on the cursor is mostly waiting and merges that must stay in
+plan order. On rules_py these are 2.7 s of claim waits, ~1.35 s of merges
+and ~0.6 s of replay out of 5.0 s. A further step is to make fewer entries
+unpublished (worker deltas for aspect jobs and `cc_build_info`) so their
+dependents start before the cursor reaches them. On OpenROAD, the
+speculation slots are held mostly by the four compiler-flag speculations.
