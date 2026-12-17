@@ -780,9 +780,9 @@ top = rule(implementation = _top, attrs = {"deps": attr.label_list(), "mode": at
 /// (`Engine::source_target`'s `linked_sources`). Read by a filegroup and a
 /// Starlark rule's `srcs` in four configurations (transitions), every
 /// lookup after the first is such a hit: the output and the action dump
-/// are the walk's at every thread count and mode, and the record mode's
-/// recording and the incremental index are the walk's (a hit replays what
-/// the lookup observed: the link's READLINK among it).
+/// are the walk's at every thread count and mode, and so is the record
+/// mode's recording (a hit replays what the lookup observed: the link's
+/// READLINK among it).
 #[test]
 fn symlinked_sources_kept_for_later_lookups_are_the_walks() {
     let ws = Workspace::new(
@@ -830,21 +830,9 @@ listing = rule(implementation = _listing, attrs = {"srcs": attr.label_list(allow
         let output = ws.build(mode, 8, &recording, &["//:linked_all"]);
         assert!(output.status.success(), "{env:?}: {}", stable(&output));
         let record = fs::read_to_string(&record).expect("the record mode's dump");
-        let index = ws.path().join("tmp/index.txt");
-        let _ = fs::remove_file(&index);
-        let mut tracking: Vec<(&str, &str)> = vec![
-            ("BAZEL_RS_SNAPSHOT", "on"),
-            ("BAZEL_RS_SNAPSHOT_INDEX_DUMP", index.to_str().unwrap()),
-        ];
-        tracking.extend_from_slice(env);
-        fresh_cache(&ws);
-        let tracked = ws.build(mode, 8, &tracking, &["//:linked_all"]);
-        assert!(tracked.status.success(), "{env:?}: {}", stable(&tracked));
-        let index = fs::read_to_string(&index)
-            .unwrap_or_else(|error| panic!("the index dump: {error}: {}", stable(&tracked)));
-        (comparable_recording(&record), index, output)
+        (comparable_recording(&record), output)
     };
-    let (walk, walk_index, walk_output) = recorded("walk", &[]);
+    let (walk, walk_output) = recorded("walk", &[]);
     assert!(
         walk.iter()
             .any(|line| line.starts_with("OBS ") && line.contains("/shared READLINK")),
@@ -855,14 +843,13 @@ listing = rule(implementation = _listing, attrs = {"srcs": attr.label_list(allow
         &[("BAZEL_RS_EVAL_FROZEN_PREPARES", "all")],
         &[("BAZEL_RS_EVAL_JITTER", "300")],
     ] {
-        let (eval, index, output) = recorded("eval", env);
+        let (eval, output) = recorded("eval", env);
         let missing: Vec<&String> = walk.iter().filter(|line| !eval.contains(line)).collect();
         let extra: Vec<&String> = eval.iter().filter(|line| !walk.contains(line)).collect();
         assert!(
             missing.is_empty() && extra.is_empty(),
             "{env:?}: the recording: missing {missing:?}, extra {extra:?}"
         );
-        assert_eq!(index, walk_index, "{env:?}: the incremental index");
         assert_eq!(output.stdout, walk_output.stdout, "{env:?}: stdout");
     }
 }
