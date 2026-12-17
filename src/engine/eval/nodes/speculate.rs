@@ -129,25 +129,76 @@ pub(crate) fn scratch_slots() -> usize {
     *SLOTS
 }
 
-/// A free scratch engine's slot, else the thread's own (waiting for it).
-fn lock_scratch(
-    slots: &[std::sync::Mutex<Option<Scratch>>],
-) -> std::sync::MutexGuard<'_, Option<Scratch>> {
-    for slot in slots {
-        match slot.try_lock() {
-            Ok(guard) => return guard,
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => return poisoned.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {}
-        }
+/// Notified whenever a scratch engine's slot is released
+/// ([`ScratchGuard`]); [`lock_scratch`] waits on it for any slot.
+static RELEASED: (std::sync::Mutex<()>, std::sync::Condvar) =
+    (std::sync::Mutex::new(()), std::sync::Condvar::new());
+
+/// A scratch engine's slot held by a speculation; dropped, it wakes a
+/// speculation waiting for a slot.
+struct ScratchGuard<'a>(Option<std::sync::MutexGuard<'a, Option<Scratch>>>);
+
+impl std::ops::Deref for ScratchGuard<'_> {
+    type Target = Option<Scratch>;
+    fn deref(&self) -> &Option<Scratch> {
+        self.0
+            .as_deref()
+            .expect("a scratch slot is held until dropped")
     }
-    use std::hash::BuildHasher;
-    let index = (crate::fast_hash::FxBuildHasher::default().hash_one(std::thread::current().id())
-        as usize)
-        % slots.len();
-    let _blocked = super::super::timeline::blocked_on(|| format!("scratch engine {index}"));
-    slots[index]
+}
+
+impl std::ops::DerefMut for ScratchGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Option<Scratch> {
+        self.0
+            .as_deref_mut()
+            .expect("a scratch slot is held until dropped")
+    }
+}
+
+impl Drop for ScratchGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        // Under the lock a waiter checks the slots with: no lost wakeup.
+        let _released = RELEASED
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        RELEASED.1.notify_one();
+    }
+}
+
+/// The first scratch engine's slot that is free, whichever it is. (It
+/// waited for one slot fixed per thread when all were taken: on OSS
+/// rules_py, 24 speculations queued behind the 3.6 s one of
+/// `@bazel_tools//tools/cpp:compiler` while the other slot was free.)
+fn lock_scratch(slots: &[std::sync::Mutex<Option<Scratch>>]) -> ScratchGuard<'_> {
+    let free = || {
+        slots.iter().find_map(|slot| match slot.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        })
+    };
+    if let Some(guard) = free() {
+        return ScratchGuard(Some(guard));
+    }
+    let _blocked = super::super::timeline::blocked_on(|| "a scratch engine".to_owned());
+    let mut released = RELEASED
+        .0
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        if let Some(guard) = free() {
+            return ScratchGuard(Some(guard));
+        }
+        // (Bounded: a notification another evaluation's release took is
+        // no lost wakeup either.)
+        released = RELEASED
+            .1
+            .wait_timeout(released, std::time::Duration::from_millis(50))
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0;
+    }
 }
 
 /// Why a speculation did not give the providers (counted, then the

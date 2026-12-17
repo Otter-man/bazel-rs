@@ -6780,6 +6780,33 @@ impl RepositorySet {
         Arc::clone(&known.others)
     }
 
+    /// The materialized roots a [`Self::link_policy`] made now holds (its
+    /// `others`), without the rest of the policy: the very `Arc` until a
+    /// root is added to the list, so a resolution made under a policy whose
+    /// list is still this one would be made the same now (the engines'
+    /// symlinked-source memos, `Engine::source_target`). `None` in the
+    /// publication-proof mode, whose policies hold no roots.
+    pub(crate) fn link_roots(&self) -> Option<Arc<crate::source_links::RootList>> {
+        (!self.state.publication_proof).then(|| self.link_roots_held())
+    }
+
+    /// [`Self::link_roots`] outside the publication-proof mode.
+    fn link_roots_held(&self) -> Arc<crate::source_links::RootList> {
+        let sequential = crate::observed_fs::recording()
+            && crate::observed_fs::hook(crate::observed_fs::Hook::Link);
+        // The same roots as last time share the canonical list (a root
+        // that does not exist yet is retried: such a list is not kept).
+        // Neither lock is held while a path is canonicalized: the
+        // coordinator and the loading workers ask for policies all the
+        // time, and two threads canonicalizing the same new root get the
+        // same answer. Roots only begin to count: as many as last time are
+        // the same ones ([`Self::roots_materialized_count`]), recognized
+        // without building the list (a `.bzl` load through a link asks for
+        // a policy each time, while thousands of roots count).
+        let slot = usize::from(sequential);
+        self.link_others(slot, sequential)
+    }
+
     /// The shared native link policy for reads of `repository`'s sources,
     /// `.bzl` files and globs (`source_links::LinkPolicy`): materialized roots
     /// and blocked store prefixes, plus host-path reads for repositories
@@ -6809,19 +6836,7 @@ impl RepositorySet {
                 ..Default::default()
             };
         }
-        let sequential = crate::observed_fs::recording()
-            && crate::observed_fs::hook(crate::observed_fs::Hook::Link);
-        // The same roots as last time share the canonical list (a root
-        // that does not exist yet is retried: such a list is not kept).
-        // Neither lock is held while a path is canonicalized: the
-        // coordinator and the loading workers ask for policies all the
-        // time, and two threads canonicalizing the same new root get the
-        // same answer. Roots only begin to count: as many as last time are
-        // the same ones ([`Self::roots_materialized_count`]), recognized
-        // without building the list (a `.bzl` load through a link asks for
-        // a policy each time, while thousands of roots count).
-        let slot = usize::from(sequential);
-        let others = self.link_others(slot, sequential);
+        let others = self.link_roots_held();
         let prefixes = self.link_blocked_prefixes();
         let store = self.source_cache_path().ok();
         let mut canonical =

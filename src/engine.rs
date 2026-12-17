@@ -3492,6 +3492,54 @@ pub(crate) struct SourceDirProbe {
     pub(crate) recorded: Option<Option<Arc<crate::observed_fs::Captured>>>,
 }
 
+/// A source file's resolution kept for later lookups: what it found and
+/// recorded. A symlinked source (`Engine::source_target`'s
+/// `linked_sources`; `prepare::SharedPrepare::source` keeps any per walk)
+/// was resolved under the link policy whose materialized roots are
+/// `roots`: it is the answer of every later lookup while the policy still
+/// holds that very list ([`RepositorySet::link_roots`]: roots are only
+/// added, each addition a new list), as the source-directory probes are
+/// kept for the invocation. A hit replays what the lookup observed.
+#[derive(Clone, Debug)]
+pub(crate) struct SourceLookup {
+    pub(crate) path: PathBuf,
+    pub(crate) side: SourceSide,
+    /// `None`: no link on the way (a stable source, whatever the roots).
+    pub(crate) roots: Option<Arc<crate::source_links::RootList>>,
+    /// Looked up while recording: its observations (as
+    /// [`SourceDirProbe::recorded`]).
+    pub(crate) recorded: Option<Option<Arc<crate::observed_fs::Captured>>>,
+}
+
+/// Whether a source lookup may be kept for later ones
+/// ([`SourceLookup`]): it raised no repository sentinel, noted no
+/// order-dependent link decision (a hop into another repository's root)
+/// and observed nothing whose effect depends on the order it reaches the
+/// recording in (a taint, a supersession).
+pub(crate) struct LinkedClean {
+    sentinels: u64,
+    earlier: bool,
+}
+
+impl LinkedClean {
+    pub(crate) fn begin() -> Self {
+        Self {
+            sentinels: crate::repository_demand::sentinels_raised(),
+            earlier: crate::repository_demand::take_order_dependent(),
+        }
+    }
+
+    pub(crate) fn end(self, recorded: Option<&Option<Arc<crate::observed_fs::Captured>>>) -> bool {
+        let noted = crate::repository_demand::take_order_dependent();
+        crate::repository_demand::restore_order_dependent(self.earlier || noted);
+        !noted
+            && crate::repository_demand::sentinels_raised() == self.sentinels
+            && recorded
+                .and_then(Option::as_ref)
+                .is_none_or(|captured| captured.order_free())
+    }
+}
+
 /// What [`SourceDirProbe`] found.
 #[derive(Clone, Debug)]
 pub(crate) enum DirProbe {
@@ -3830,6 +3878,8 @@ pub struct Engine {
     source_directories: Shared<BTreeMap<PathBuf, BTreeSet<Label>>>,
     /// `source_target`'s probes of the directories on a source path.
     source_dir_probes: Shared<SourceProbeMap>,
+    /// `source_target`'s symlinked sources ([`SourceLookup`]).
+    linked_sources: Shared<HashMap<Label, SourceLookup>>,
     /// Request-only policy; tree/manifest/mode flags live in configurations.
     compact_repo_mapping: bool,
     /// A label `--run_under` (LabelRunUnder): the late-bound
@@ -4057,6 +4107,7 @@ impl Engine {
             deferred_duplicates: Default::default(),
             source_directories: Default::default(),
             source_dir_probes: Default::default(),
+            linked_sources: Default::default(),
             compact_repo_mapping: true,
             run_under: None,
             output_selection: OutputSelection::default(),
@@ -5069,16 +5120,63 @@ impl Engine {
     /// The path of a declared source-file target, checking its package
     /// boundaries and recording missing files and source directories, and
     /// whether it may be memoized: a symlinked source resolves under the
-    /// link policy of the repositories materialized so far, so it is
-    /// resolved again on every lookup, as before.
+    /// link policy of the repositories materialized so far, so it is not
+    /// (`source_targets`); its resolution is kept in `linked_sources` with
+    /// the policy's roots and reused while no root was added to them
+    /// ([`SourceLookup`]).
     fn source_target(&mut self, label: &Label) -> Result<(PathBuf, bool), String> {
+        let recording = crate::observed_fs::recording();
+        if let Some(known) = self.linked_sources.get(label)
+            && known.recorded.is_some() == recording
+            && let Some(roots) = &known.roots
+            && self
+                .repositories
+                .link_roots()
+                .is_some_and(|now| Arc::ptr_eq(&now, roots))
+        {
+            let known = known.clone();
+            // The memo rule (docs/ANALYSIS_SNAPSHOT_RECORDING.md): a hit
+            // records what the miss observed.
+            if let Some(observed) = &known.recorded {
+                crate::observed_fs::replay_some(observed.as_ref());
+            }
+            known
+                .side
+                .apply(&mut self.missing_sources, &mut self.source_directories);
+            return Ok((known.path, false));
+        }
         let mut side = SourceSide::default();
-        let found = source_target_in(
-            &self.repositories,
-            label,
-            &mut *self.source_dir_probes,
-            &mut side,
-        );
+        let mut roots = None;
+        let repositories = &self.repositories;
+        let probes = &mut *self.source_dir_probes;
+        let mut lookup = || {
+            source_target_with(repositories, label, probes, &mut side, &mut |repository| {
+                let policy = repositories.link_policy(repository);
+                roots = Some(Arc::clone(&policy.others));
+                policy
+            })
+        };
+        let clean = LinkedClean::begin();
+        let (found, recorded) = if recording {
+            let (found, observed) = crate::observed_fs::capture(&mut lookup);
+            (found, Some(observed))
+        } else {
+            (lookup(), None)
+        };
+        if clean.end(recorded.as_ref())
+            && let Ok((path, false)) = &found
+            && let Some(roots) = roots
+        {
+            self.linked_sources.insert(
+                label.clone(),
+                SourceLookup {
+                    path: path.clone(),
+                    side: side.clone(),
+                    roots: Some(roots),
+                    recorded,
+                },
+            );
+        }
         side.apply(&mut self.missing_sources, &mut self.source_directories);
         found
     }

@@ -394,6 +394,11 @@ pub(super) struct BatchMemos {
         delta::SingleFlight<TargetIdentityKey, Arc<crate::starlark_types::Target>>,
     pub(super) output_groups:
         delta::SingleFlight<ConfiguredTargetKey, starlark::values::OwnedFrozenValue>,
+    /// The source files its prepares resolved ([`super::SourceLookup`]; a
+    /// symlinked one as `Engine::source_target` keeps it, reused by a job
+    /// whose policy holds the same roots). Not moved into the engine: the
+    /// coordinator memoizes a stable one at its merge.
+    pub(super) sources: delta::SingleFlight<Label, super::SourceLookup>,
 }
 
 /// Marker of a prepare off the coordinator that needs the coordinator
@@ -689,19 +694,39 @@ impl SharedPrepare<'_> {
         if !declared {
             return None;
         }
-        let mut side = SourceSide::default();
-        let mut probes = ReadThrough {
-            base: &self.engine.source_dir_probes,
-            own: &mut self.probes,
+        // A source another prepare of the walk resolved (a symlinked one
+        // under the same roots: its view of them, `link_policies`, is this
+        // job's; none materialize while a walk runs) is that answer.
+        let recording = crate::observed_fs::recording();
+        let memos = self.memos;
+        let mut own = None;
+        let known = memos
+            .sources
+            .get_or_fill(label, || {
+                let (found, side, keep) = self.resolve_source(label, recording);
+                own = Some((found, side));
+                Ok::<_, std::convert::Infallible>(keep)
+            })
+            .ok()
+            .flatten();
+        let (found, side) = match (own, known) {
+            (Some(own), _) => own,
+            (None, Some(known)) if self.reuses(label, &known, recording) => {
+                // The memo rule (docs/ANALYSIS_SNAPSHOT_RECORDING.md): a hit
+                // records what the miss observed.
+                if let Some(observed) = &known.recorded {
+                    crate::observed_fs::replay_some(observed.as_ref());
+                }
+                (
+                    Ok((known.path.clone(), known.roots.is_none())),
+                    known.side.clone(),
+                )
+            }
+            (None, _) => {
+                let (found, side, _) = self.resolve_source(label, recording);
+                (found, side)
+            }
         };
-        let repositories = &self.engine.repositories;
-        let policies = &mut self.link_policies;
-        let found = source_target_with(repositories, label, &mut probes, &mut side, &mut |name| {
-            policies
-                .entry(name.to_owned())
-                .or_insert_with(|| repositories.link_policy(name))
-                .clone()
-        });
         let (path, stable) = found.ok()?;
         // A symlinked source's answer depends on the materialized
         // repository roots: the walk's own (none materialized since it
@@ -722,6 +747,74 @@ impl SharedPrepare<'_> {
             .sources
             .push((label.clone(), path.clone(), stable, side));
         Some(Ok(Target::Source(path)))
+    }
+
+    /// The lookup of [`Self::source`]: what it found and records, and the
+    /// entry other prepares may reuse ([`super::LinkedClean`]'s rule).
+    fn resolve_source(
+        &mut self,
+        label: &Label,
+        recording: bool,
+    ) -> (
+        Result<(PathBuf, bool), String>,
+        SourceSide,
+        Option<super::SourceLookup>,
+    ) {
+        let mut side = SourceSide::default();
+        let mut roots = None;
+        let mut probes = ReadThrough {
+            base: &self.engine.source_dir_probes,
+            own: &mut self.probes,
+        };
+        let repositories = &self.engine.repositories;
+        let policies = &mut self.link_policies;
+        let mut lookup = || {
+            source_target_with(repositories, label, &mut probes, &mut side, &mut |name| {
+                let policy = policies
+                    .entry(name.to_owned())
+                    .or_insert_with(|| repositories.link_policy(name))
+                    .clone();
+                roots = Some(Arc::clone(&policy.others));
+                policy
+            })
+        };
+        let clean = super::LinkedClean::begin();
+        let (found, recorded) = if recording {
+            let (found, observed) = crate::observed_fs::capture(&mut lookup);
+            (found, Some(observed))
+        } else {
+            (lookup(), None)
+        };
+        let roots = match (clean.end(recorded.as_ref()), &found, roots) {
+            (true, Ok((_, true)), _) => None,
+            (true, Ok((_, false)), Some(roots)) => Some(Some(roots)),
+            _ => return (found, side, None),
+        };
+        let keep = found.as_ref().ok().map(|(path, _)| super::SourceLookup {
+            path: path.clone(),
+            side: side.clone(),
+            roots: roots.flatten(),
+            recorded,
+        });
+        (found, side, keep)
+    }
+
+    /// Whether `known`, another prepare's lookup of source `label`, is
+    /// this job's answer: recording as it does, and a symlinked one made
+    /// under the roots this job's policy for the label's repository holds.
+    fn reuses(&mut self, label: &Label, known: &super::SourceLookup, recording: bool) -> bool {
+        if known.recorded.is_some() != recording {
+            return false;
+        }
+        let Some(roots) = &known.roots else {
+            return true;
+        };
+        let repositories = &self.engine.repositories;
+        let policy = self
+            .link_policies
+            .entry(label.repository.to_string())
+            .or_insert_with(|| repositories.link_policy(&label.repository));
+        Arc::ptr_eq(&policy.others, roots)
     }
 }
 
@@ -933,6 +1026,7 @@ impl Engine {
             views,
             identities,
             output_groups,
+            sources: _,
         } = memos;
         let tracking = self.tracking();
         let identities_into = |target_identities: &mut TargetIdentities| {

@@ -2174,6 +2174,13 @@ pub struct Captured {
 }
 
 impl Captured {
+    /// Whether none of its events depends on the order it reaches the
+    /// recorder in ([`Events::order_dependent`], a supersession): a memo
+    /// entry carrying it may be replayed by any hit.
+    pub fn order_free(&self) -> bool {
+        !self.order_dependent && !self.supersedes
+    }
+
     /// Whether its events reached the recorder (a frame that holds it
     /// committed, or a replay outside every frame).
     pub fn is_recorded(&self) -> bool {
