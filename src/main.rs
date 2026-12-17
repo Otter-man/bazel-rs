@@ -3966,9 +3966,12 @@ fn run_tail(
     } else {
         None
     };
-    let run_under_executable = run_under_target
+    let run_under_paths = run_under_target
         .as_ref()
-        .map(|runner| run_paths(cache, runner).executable);
+        .map(|runner| run_paths(cache, runner));
+    let run_under_executable = run_under_paths
+        .as_ref()
+        .map(|paths| paths.executable.clone());
     let test_info = match planned_command {
         bazel_rs::request::RequestCommand::Run { test, .. } => test,
         _ => Err(format!(
@@ -4032,6 +4035,7 @@ fn run_tail(
     }
     // In the output tree, like genuine's execroot (B101).
     let paths = run_paths(cache, &target);
+    let started_paths = paths.clone();
     let (executable, execroot) = (paths.executable, paths.root);
     let runfiles_working_directory = paths.runfiles.map(|directory| {
         if runfiles.enable_runfiles {
@@ -4137,8 +4141,10 @@ fn run_tail(
     write_lockfile();
     bazel_rs::digest_memo::finish();
     // The target runs in this process's place: the last uses are recorded,
-    // the collection waits for a later command.
-    bazel_rs::cache_gc::finish(false);
+    // the collection waits for a later command. The command stays
+    // registered with the collector until its outputs are linked again and
+    // checked below (their entries stay protected meanwhile).
+    bazel_rs::cache_gc::record_uses_before_exec();
     bazel_rs::worker::shutdown();
     // What the run names in the output tree, linked again under the
     // publication lock, which the exec releases (B101): a concurrent
@@ -4155,6 +4161,13 @@ fn run_tail(
         );
     }
     pause_at(pause.as_deref(), "locked", "release");
+    // The relink skips a source that is gone and only warns on a failed
+    // rename: never start another command's program.
+    verify_run_paths(cache, &target, &started_paths)?;
+    if let (Some(runner), Some(paths)) = (&run_under_target, &run_under_paths) {
+        verify_run_paths(cache, runner, paths)?;
+    }
+    bazel_rs::cache_gc::unregister_before_exec();
     bazel_rs::perf_mark("run.exec");
     let error = bazel_rs::spawn_lock::exec(&mut process);
     Err(format!("cannot execute {}: {error}", argv[0]))
@@ -4180,6 +4193,33 @@ fn pause_at(directory: Option<&Path>, reached: &str, resume: &str) {
     }
 }
 
+/// crate::output_tree::verify_run_paths for `target` started at `paths`.
+fn verify_run_paths(
+    cache: &Path,
+    target: &bazel_rs::engine::RunTarget,
+    paths: &bazel_rs::output_tree::RunPaths,
+) -> Result<(), String> {
+    bazel_rs::output_tree::verify_run_paths(
+        cache,
+        paths,
+        &target.executable,
+        published_tree(target),
+    )
+}
+
+fn published_tree(
+    target: &bazel_rs::engine::RunTarget,
+) -> Option<bazel_rs::output_tree::PublishedTree<'_>> {
+    target
+        .runfiles
+        .as_ref()
+        .map(|tree| bazel_rs::output_tree::PublishedTree {
+            directory: &tree.directory,
+            executable: &tree.executable,
+            root: &tree.root,
+        })
+}
+
 /// Where `run` starts `target` (crate::output_tree::run_paths, B101).
 fn run_paths(
     cache: &Path,
@@ -4189,14 +4229,7 @@ fn run_paths(
         cache,
         &target.executable,
         &target.executable_exec,
-        target
-            .runfiles
-            .as_ref()
-            .map(|tree| bazel_rs::output_tree::PublishedTree {
-                directory: &tree.directory,
-                executable: &tree.executable,
-                root: &tree.root,
-            }),
+        published_tree(target),
     )
 }
 

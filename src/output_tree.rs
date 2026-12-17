@@ -174,6 +174,64 @@ pub fn run_paths(
     }
 }
 
+/// After [`publish_for_run`], under its lock: whether the output tree holds
+/// *this* run's executable (and runfiles tree) where [`run_paths`] starts it.
+/// The relink skips a source that is gone and only reports a failed rename,
+/// so another command's version could still be there: a regular file must
+/// be the published one's inode, a symlink output's link must name what the
+/// published one does, and the runfiles directory must link this run's
+/// tree. A mismatch is an error — `run` never starts another command's
+/// program. Paths outside the output tree (the fallback to the tree entry,
+/// a source file) are what they are and pass.
+pub fn verify_run_paths(
+    cache: &Path,
+    paths: &RunPaths,
+    executable: &Path,
+    tree: Option<PublishedTree<'_>>,
+) -> Result<(), String> {
+    let root = execution_root(cache);
+    let mismatch = |what: &str, path: &Path, expected: &Path| {
+        format!(
+            "cannot run: the output tree does not hold this run's {what}: {} is not {} (another command of this workspace replaced it, or its cache entry is gone); run the command again",
+            path.display(),
+            expected.display()
+        )
+    };
+    if paths.executable.starts_with(&root) {
+        let same = match (
+            fs::symlink_metadata(executable),
+            fs::symlink_metadata(&paths.executable),
+        ) {
+            (Ok(published), Ok(linked)) if published.file_type().is_file() => {
+                linked.file_type().is_file()
+                    && linked.dev() == published.dev()
+                    && linked.ino() == published.ino()
+            }
+            (Ok(published), Ok(linked)) if published.file_type().is_symlink() => {
+                // link_entry's text: a relative link keeps its own, an
+                // absolute one names the published link.
+                let wanted = fs::read_link(executable)
+                    .ok()
+                    .filter(|text| text.is_relative())
+                    .unwrap_or_else(|| executable.to_path_buf());
+                linked.file_type().is_symlink()
+                    && fs::read_link(&paths.executable).is_ok_and(|text| text == wanted)
+            }
+            _ => false,
+        };
+        if !same {
+            return Err(mismatch("executable", &paths.executable, executable));
+        }
+    }
+    if let (Some(tree), Some(runfiles)) = (tree, &paths.runfiles)
+        && runfiles.starts_with(&root)
+        && fs::read_link(runfiles).ok().as_deref() != Some(tree.directory)
+    {
+        return Err(mismatch("runfiles tree", runfiles, tree.directory));
+    }
+    Ok(())
+}
+
 /// The outcome of one [`publish`].
 #[derive(Debug, Default)]
 pub struct Published {
@@ -226,7 +284,7 @@ pub fn publish(
         }
     }
     let lock = lock_publication(cache);
-    let mut published = publish_wanted(cache, &wanted);
+    let mut published = publish_wanted(cache, &wanted, true);
     if let Err(error) = lock {
         published.error.get_or_insert(error);
     }
@@ -252,10 +310,13 @@ pub fn publish_for_run<'a>(
         .into_iter()
         .filter_map(|output| Some((exec_path(&actions, output)?, output.to_path_buf())))
         .collect();
+    // The record is read, never rewritten here: the graph's publication
+    // kept it, and the hold stays as short as the relink (the next build's
+    // publication stamps what this one changed).
     match lock_publication(cache) {
-        Ok(lock) => (publish_wanted(cache, &wanted), Some(lock)),
+        Ok(lock) => (publish_wanted(cache, &wanted, false), Some(lock)),
         Err(error) => {
-            let mut published = publish_wanted(cache, &wanted);
+            let mut published = publish_wanted(cache, &wanted, false);
             published.error.get_or_insert(error);
             (published, None)
         }
@@ -345,8 +406,10 @@ fn lock_publication_file(
     }
 }
 
-/// [`publish`] of `wanted` (exec path, published source) pairs.
-fn publish_wanted(cache: &Path, wanted: &[(PathBuf, PathBuf)]) -> Published {
+/// [`publish`] of `wanted` (exec path, published source) pairs; with
+/// `update_record`, the record of what the tree holds is brought up to date
+/// (its directories stamped again, the file rewritten when it changed).
+fn publish_wanted(cache: &Path, wanted: &[(PathBuf, PathBuf)], update_record: bool) -> Published {
     let start = SystemTime::now();
     let root = execution_root(cache);
     let mut tree = Tree {
@@ -569,6 +632,9 @@ fn publish_wanted(cache: &Path, wanted: &[(PathBuf, PathBuf)]) -> Published {
                 }
             }
         }
+    }
+    if !update_record {
+        return tree.published;
     }
     // The next record: clean directories keep their stamps and entries;
     // every other directory this build looked at is stamped
@@ -1376,6 +1442,114 @@ mod tests {
                 runfiles: None,
             }
         );
+    }
+
+    /// [`verify_run_paths`] after the run's relink: the output tree must hold
+    /// this run's executable and tree; another command's file left there (a
+    /// relink whose source is gone does nothing) is an error.
+    #[test]
+    fn the_run_checks_that_the_output_tree_holds_its_own_executable() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path();
+        let bin = "bazel-out/k8-fastbuild/bin";
+        let exec = PathBuf::from(format!("{bin}/pkg/tool"));
+        let file = cache.join("actions/a/outputs").join(&exec);
+        write(&file, "#!/bin/sh\nmine\n");
+        let tree_root = cache.join("actions/t/outputs");
+        let tree_directory = tree_root.join(format!("{bin}/pkg/tool.runfiles"));
+        let sibling = tree_root.join(&exec);
+        write(&tree_directory.join("MANIFEST"), "");
+        write(&sibling, "#!/bin/sh\nmine\n");
+        let tree = PublishedTree {
+            directory: &tree_directory,
+            executable: &sibling,
+            root: &tree_root,
+        };
+        let mut results = BTreeMap::new();
+        results.insert("a".to_owned(), result(&[&file]));
+        results.insert("t".to_owned(), result(&[&tree_directory.join("MANIFEST")]));
+        assert_eq!(
+            publish(cache, &results, &HashSet::from(["t".to_owned()])).error,
+            None
+        );
+        let paths = run_paths(cache, &file, &exec, Some(tree));
+        let x = execution_root(cache);
+        assert_eq!(paths.executable, x.join(&exec));
+        assert_eq!(verify_run_paths(cache, &paths, &file, Some(tree)), Ok(()));
+        // Another command's version, and this run's entry gone (collected):
+        // the relink cannot put it back.
+        fs::remove_file(x.join(&exec)).unwrap();
+        write(&x.join(&exec), "#!/bin/sh\nother\n");
+        let gone = cache.join("actions/gone/outputs").join(&exec);
+        let (published, lock) = publish_for_run(cache, [gone.as_path()]);
+        assert_eq!(published.error, None);
+        drop(lock);
+        let error = verify_run_paths(cache, &paths, &gone, Some(tree)).unwrap_err();
+        assert!(
+            error.contains("does not hold this run's executable"),
+            "{error}"
+        );
+        assert!(verify_run_paths(cache, &paths, &file, Some(tree)).is_err());
+        // The relink puts this run's file back.
+        let (published, _lock) = publish_for_run(cache, [file.as_path(), tree_directory.as_path()]);
+        assert_eq!(published.error, None);
+        assert_eq!(verify_run_paths(cache, &paths, &file, Some(tree)), Ok(()));
+        drop(_lock);
+        // Another tree linked at the runfiles directory.
+        let runfiles = x.join(format!("{bin}/pkg/tool.runfiles"));
+        fs::remove_file(&runfiles).unwrap();
+        std::os::unix::fs::symlink(cache.join("actions/other/outputs"), &runfiles).unwrap();
+        let error = verify_run_paths(cache, &paths, &file, Some(tree)).unwrap_err();
+        assert!(error.contains("runfiles tree"), "{error}");
+        // A symlink output: the link must name the published one.
+        let link = cache.join("actions/s/outputs").join(&exec);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("/workspace/pkg/tool.sh", &link).unwrap();
+        fs::remove_file(x.join(&exec)).unwrap();
+        std::os::unix::fs::symlink(&link, x.join(&exec)).unwrap();
+        let paths = run_paths(cache, &link, &exec, None);
+        assert_eq!(verify_run_paths(cache, &paths, &link, None), Ok(()));
+        fs::remove_file(x.join(&exec)).unwrap();
+        std::os::unix::fs::symlink("/elsewhere", x.join(&exec)).unwrap();
+        assert!(verify_run_paths(cache, &paths, &link, None).is_err());
+        // Started from the tree entry (the fallback): nothing in X to check.
+        let entry = RunPaths {
+            executable: sibling.clone(),
+            root: tree_root.clone(),
+            runfiles: Some(tree_directory.clone()),
+        };
+        assert_eq!(verify_run_paths(cache, &entry, &file, Some(tree)), Ok(()));
+    }
+
+    /// [`publish_for_run`] reads the record (its shortcut) but never
+    /// rewrites it: the hold stays the relink.
+    #[test]
+    fn the_run_relink_reads_the_record_without_rewriting_it() {
+        crate::dir_stamps::SETTLE_ALL.with(|settle| settle.set(true));
+        let temp = tempfile::tempdir().unwrap();
+        let cache = fs::canonicalize(temp.path()).unwrap();
+        let cache = cache.as_path();
+        let bin = "bazel-out/k8-fastbuild/bin";
+        let exec = PathBuf::from(format!("{bin}/pkg/tool"));
+        let file = cache.join("actions/a/outputs").join(&exec);
+        write(&file, "tool");
+        let mut results = BTreeMap::new();
+        results.insert("a".to_owned(), result(&[&file]));
+        // The second publication finds its directories unchanged and
+        // stamps them (coarse directory times: not within one tick).
+        assert_eq!(publish(cache, &results, &HashSet::new()).error, None);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert_eq!(publish(cache, &results, &HashSet::new()).error, None);
+        let record = record_path(&execution_root(cache));
+        let before = fs::read(&record).expect("the publication wrote a record");
+        let x = execution_root(cache).join(&exec);
+        fs::remove_file(&x).unwrap();
+        write(&x, "other");
+        let (published, _lock) = publish_for_run(cache, [file.as_path()]);
+        assert_eq!((published.error, published.linked), (None, 1));
+        assert_eq!(fs::read(&record).unwrap(), before);
+        assert_eq!(fs::read_to_string(&x).unwrap(), "tool");
+        crate::dir_stamps::SETTLE_ALL.with(|settle| settle.set(false));
     }
 
     /// [`publish_for_run`] links the run's outputs again and keeps the

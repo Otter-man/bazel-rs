@@ -314,6 +314,45 @@ fn workspaces_sharing_a_cache_name_their_own_output_trees() {
     );
 }
 
+/// After its last publication `run` checks that the output tree holds its
+/// own executable: another command's file there (here put in place while
+/// the run waits after the relink, as a relink whose source was collected
+/// would leave it) fails the run with an error; the program never starts.
+#[test]
+fn a_run_never_starts_another_commands_program() {
+    let ws = Workspace::new();
+    conc(&ws);
+    let cache = ws.tmp.join("cache");
+    let x = ws.execution_root(&cache);
+    let tool = x.join("bazel-out/k8-fastbuild/bin/conc/tool");
+    let pause = ws.tmp.join("pause");
+    let run = paused_run(&ws, &cache, &pause, "V=one");
+    wait_for(&pause.join("waiting"));
+    fs::write(pause.join("go"), "").unwrap();
+    wait_for(&pause.join("locked"));
+    fs::remove_file(&tool).unwrap();
+    fs::write(&tool, "#!/bin/sh\necho another-commands-program\n").unwrap();
+    fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    fs::write(pause.join("release"), "").unwrap();
+    let run = run.wait_with_output().unwrap();
+    assert_eq!(run.status.code(), Some(1), "{}", stderr(&run));
+    assert!(
+        run.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+    assert!(
+        stderr(&run).contains("cannot run: the output tree does not hold this run's executable"),
+        "{}",
+        stderr(&run)
+    );
+    // The next run links its own again.
+    assert_eq!(
+        ws.ok(&cache, &["run", "--action_env=V=one", "//conc:tool"]),
+        "one\n"
+    );
+}
+
 /// `clean` empties the output tree; the next `run` publishes it again (its
 /// manifest is a cache hit naming the same paths).
 #[test]
