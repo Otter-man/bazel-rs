@@ -379,7 +379,37 @@ branch `b101-phase1`, see "Phase 1 as implemented" below):
   own outputs again (the executable, its tree's directory, the input
   manifest, every generated runfile, and a `--run_under` label's) and keeps
   it until the exec closes it: the hold is that relink (O(changed), normally
-  nothing to change) plus the exec. Measured below.
+  nothing to change; the output tree's record is read, not rewritten) plus
+  the exec. Measured below.
+* **The check after the relink** (oracle implementation review). The
+  relink skips a source that is gone and only warns on a failed rename, so
+  `run` then checks, still under the lock, that the output tree holds *its*
+  executable (a regular file: the published inode; a symlink output: the
+  link naming the published one) and its runfiles directory link; a
+  mismatch fails the run (`cannot run: the output tree does not hold this
+  run's executable: …; run the command again`) — it never starts another
+  command's program. The collector: `run` records its marks before the
+  relink (`cache_gc::record_uses_before_exec`, outside the lock) but stays
+  registered as a live command until after the check
+  (`cache_gc::unregister_before_exec`, right before the exec), so a
+  concurrent collection cannot take an entry the relink links from
+  (before, `cache_gc::finish(false)` unregistered it first). After the exec
+  the program is not protected, as before: its regular files are hardlinks
+  in the output tree and survive a collection; its tree directory and
+  symlink outputs are links into entries.
+* **Known limitations.** (1) An output base on another file system
+  (`--output_base` elsewhere, `EXDEV`) or an inode at its link limit
+  (`EMLINK`): the output tree holds symlinks to the entries instead of
+  hardlinks, so `run` falls back to the tree entry's executable sibling and
+  B101 is not fixed there (manifest targets still name the output tree,
+  whose symlinks resolve into the entries). (2) An executable that is a
+  symlink output whose target is a generated file (an `actions.symlink` to
+  a binary): `$0` is the output tree's link, but `/proc/self/exe` resolves
+  through it into the producer's entry, where genuine resolves to the
+  target's execroot path; a program that finds its runfiles from
+  `/proc/self/exe` sees no `.runfiles` beside it (before B101 the tree
+  entry's sibling was a regular file beside its tree). Phase 2 (symlink
+  outputs in the output tree with genuine's link texts) covers it.
 * **Repro after phase 1** (debug build of the branch, §2's workspace):
   `run` of `typedoc_copy` and `gen_tool`, the MANIFEST lookup and
   `multi_direct` (the ~/code case) find `docs-out`, `plain.txt` and

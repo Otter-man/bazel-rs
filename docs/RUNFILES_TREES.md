@@ -387,8 +387,8 @@ work is a symlink per published runfile and the post-run source check).
   like genuine's execroot, the other outputs, `<exe>.runfiles_manifest` and
   `<exe>.repo_mapping` are beside it), or the tree entry's executable
   sibling when the output tree cannot serve it (a hardlink that fell back to
-  a symlink: an `--output_base` on another file system), or the file
-  target's path. Right before it execs, `run` links its outputs into the
+  a symlink: an `--output_base` on another file system, where B101 is not
+  fixed), or the file target's path. Right before it execs, `run` links its outputs into the
   output tree again under the tree's publication lock and keeps the lock
   until the exec (docs/INFO.md). `--run_under=COMMAND-PREFIX` is put in front as
   given; a label (LabelRunUnder, `--run_under=//pkg:runner OPTIONS`) is
