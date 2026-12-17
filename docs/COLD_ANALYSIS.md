@@ -984,6 +984,7 @@ kept; non-LTO builds of main and the branch):
 |---|---|---|
 | rules_py, 3 rounds | 27.86 (26.98–29.53); 182.5; 3,867 | 21.77 (21.36–21.91); 139.1; 3,770 |
 | OpenROAD, 5 rounds | 18.00 (17.30–23.37); 172.6; 3,765 | 18.32 (17.55–23.12); 173.8; 3,768 |
+| rules_python-bzlmod, 3 rounds | 13.34 (12.84–13.34); 42.2; 2,561 | 13.14 (12.84–13.49); 42.4; 2,561 |
 
 rules_py: the compiler flag's speculation 3.6 → 1.1 s, no stall, natives'
 CPU down ~45 s. OpenROAD has no such sources (unchanged; its wall time
@@ -994,13 +995,16 @@ runs after filling a store are slower for both binaries (OpenROAD ~23 s):
 the store's fresh trees settle their manifests' fingerprints over the next
 runs, so a "repositories fetched" A/B should drop them.
 
-Identity (the same workspace path for both binaries, `BAZEL_RS_DUMP_ACTIONS=1`,
-`BAZEL_RS_SNAPSHOT=record` with its dump): stdout, the action dump (rules_py
-3,309,792 lines), the rest of stderr and the recorded observations (without
-the fresh copy's stat keys) identical to main's. One of three main runs of
-rules_py recorded 11 more observations (a direct repository's `file/BUILD`
-package and its spec's selection read; the other two main runs and every
-branch run did not): main's own variance.
+Identity (a fresh copy at one workspace path for every run, the same
+filled store, `BAZEL_RS_DUMP_ACTIONS=1`, `BAZEL_RS_SNAPSHOT=record` with its
+dump; the first run at that path, which also evaluates what the path's
+worktree state does not hold yet, compared only as a warm-up): stdout, the
+action dump, the rest of stderr and the recorded observations (without the
+fresh copy's stat keys) are main's, and two branch runs agree — rules_py
+`//...` (3,309,792 dump lines, 78,083 observations), OpenROAD `//...`
+(243,681 observations; its dump exceeds 12 GB of memory) and `//:openroad`
+(17,564,595 dump lines), rules_python-bzlmod `//...` (282,643 dump
+lines).
 
 Next (in order): the pass-2 walk's cursor (rules_py's 277k entries merged
 at ~32 µs each: the natives' fast merge and the jobs readied by a native's
