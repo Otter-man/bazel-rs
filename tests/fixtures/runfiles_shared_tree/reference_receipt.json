@@ -1,0 +1,32 @@
+{
+ "schema": "runfiles-shared-tree-reference-receipt/v1",
+ "purpose": "Genuine Bazel 9.3.1: what run, a manifest lookup and readlink -f find beside the paths they resolve, and the runfiles manifests (B101), replayed by tests/runfiles_shared_tree.rs.",
+ "reference": {
+  "binary": "bazel-9.3.1-linux-x86_64",
+  "sha256": "7f775b54bbec487efaf0f49ccda1d2ed02cd34f582edfdd6aeeec76e39ef585c",
+  "startup": "--batch --ignore_all_rc_files --output_user_root=<private> --host_jvm_args=-Xmx2g",
+  "flags": "--lockfile_mode=off",
+  "env": "env -i PATH=/usr/bin:/bin, private HOME and TMPDIR (proxy variables kept)"
+ },
+ "script": "tests/fixtures/runfiles_shared_tree/capture.py",
+ "script_sha256": "9f7a94cca77775843cfc28ce3878fd7c526a0a94fe5ac65ffa13043bcdb9e159",
+ "runs": {
+  "link_tool": {
+   "exit_code": 0,
+   "stdout": "probe=direct\n  0=EXECROOT/bazel-out/k8-fastbuild/bin/pkg/link_tool\n  readlink_f_0=<WS>/pkg/probe.sh\n  bash_source: docs-out=docs-readme plain=plain-generated other=other-generated manifest=beside\n  readlink: docs-out=MISSING plain=MISSING other=MISSING manifest=beside\n"
+  },
+  "gen_tool": {
+   "exit_code": 0,
+   "stdout": "probe=direct\n  0=EXECROOT/bazel-out/k8-fastbuild/bin/pkg/gen_tool\n  readlink_f_0=EXECROOT/bazel-out/k8-fastbuild/bin/pkg/gen_tool\n  bash_source: docs-out=docs-readme plain=plain-generated other=other-generated manifest=beside\n  readlink: docs-out=docs-readme plain=plain-generated other=other-generated manifest=beside\n"
+  },
+  "lookup": {
+   "exit_code": 0,
+   "stdout": "lookup: manifest=.runfiles_manifest\nprobe=via_manifest\n  0=EXECROOT/bazel-out/k8-fastbuild/bin/pkg/link_tool\n  readlink_f_0=<WS>/pkg/probe.sh\n  bash_source: docs-out=docs-readme plain=plain-generated other=other-generated manifest=beside\n  readlink: docs-out=MISSING plain=MISSING other=MISSING manifest=beside\n"
+  }
+ },
+ "manifests": {
+  "link_tool": "_main/pkg/docs-out <EXECROOT>/bazel-out/k8-fastbuild/bin/pkg/docs-out\n_main/pkg/link_tool <EXECROOT>/bazel-out/k8-fastbuild/bin/pkg/link_tool\n_main/pkg/plain.txt <EXECROOT>/bazel-out/k8-fastbuild/bin/pkg/plain.txt\n_main/pkg/probe.sh <WS>/pkg/probe.sh\n_repo_mapping <EXECROOT>/bazel-out/k8-fastbuild/bin/pkg/link_tool.repo_mapping\n",
+  "gen_tool": "_main/pkg/docs-out <EXECROOT>/bazel-out/k8-fastbuild/bin/pkg/docs-out\n_main/pkg/gen_tool <EXECROOT>/bazel-out/k8-fastbuild/bin/pkg/gen_tool\n_main/pkg/plain.txt <EXECROOT>/bazel-out/k8-fastbuild/bin/pkg/plain.txt\n_main/pkg/probe.sh <WS>/pkg/probe.sh\n_repo_mapping <EXECROOT>/bazel-out/k8-fastbuild/bin/pkg/gen_tool.repo_mapping\n",
+  "lookup": "_main/pkg/docs-out <EXECROOT>/bazel-out/k8-fastbuild/bin/pkg/docs-out\n_main/pkg/link_tool <EXECROOT>/bazel-out/k8-fastbuild/bin/pkg/link_tool\n_main/pkg/lookup <EXECROOT>/bazel-out/k8-fastbuild/bin/pkg/lookup\n_main/pkg/lookup.sh <WS>/pkg/lookup.sh\n_main/pkg/plain.txt <EXECROOT>/bazel-out/k8-fastbuild/bin/pkg/plain.txt\n_main/pkg/probe.sh <WS>/pkg/probe.sh\n_repo_mapping <EXECROOT>/bazel-out/k8-fastbuild/bin/pkg/lookup.repo_mapping\n"
+ }
+}
