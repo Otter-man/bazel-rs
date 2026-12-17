@@ -359,6 +359,76 @@ branch `b101-phase1`, see "Phase 1 as implemented" below):
    (`scripts/oss_corpus.py`). Measurements: no-op build and `run` before and
    after, manifests re-executed once after the upgrade.
 
+### Phase 1 as implemented
+
+* **Code.** `crate::action::runfiles_target` (the manifest arm of
+  `run_transform`; the key under `runfiles-manifest-x1`,
+  `frame_manifest_entries`); `crate::output_tree::{run_paths,
+  publish_for_run, lock_publication}` (`<state>/execroot.lock`); `run_tail`
+  in main.rs (`run_paths`, `run_outputs`, the last publication right before
+  the exec); `scheduler::audit_manifest_readers`
+  (`BAZEL_RS_AUDIT_MANIFEST_READERS=1`). Trees, their keys, their
+  `MANIFEST` link and the snapshot codec are unchanged.
+* **The lock's hold.** Between `publish` (after the graph) and the exec a
+  `run` saves the analysis snapshot, prints its result, ends the build event
+  files (a BES upload can take seconds), writes the lockfile, saves the
+  digest memo and records the collector's marks. Instead of holding the
+  lock over all that, `run` takes it again right before the exec, links its
+  own outputs again (the executable, its tree's directory, the input
+  manifest, every generated runfile, and a `--run_under` label's) and keeps
+  it until the exec closes it: the hold is that relink (O(changed), normally
+  nothing to change) plus the exec. Measured below.
+* **Repro after phase 1** (debug build of the branch, §2's workspace):
+  `run` of `typedoc_copy` and `gen_tool`, the MANIFEST lookup and
+  `multi_direct` (the ~/code case) find `docs-out`, `plain.txt` and
+  `other.txt` like genuine; their `$0` is `<state>/execroot/_main/...`;
+  runfiles.bash now exports `…/multi_direct.bash.runfiles_manifest` like
+  genuine; manifests are genuine's modulo the output base. Still different
+  (phase 1b): the physical working directory (`pwd -P`; bash's `$PWD`) is
+  the tree entry's `…/<exe>.runfiles/_main`, and `readlink -f` of a runfile
+  reached through the tree (`multi`'s `command()` path, node resolving a
+  rules_js package) leaves for its entry.
+* **Tests.** `tests/runfiles_shared_tree.rs`: the genuine 9.3.1 receipt
+  (`tests/fixtures/runfiles_shared_tree`: `run` of a symlink-output and a
+  generated executable, a MANIFEST lookup, `readlink -f`, three manifests)
+  replayed exactly; a `run` paused between its build and its last
+  publication (test hook `BAZEL_RS_TEST_RUN_PAUSE`) puts its own version
+  back after another command published another, and another command's
+  publication waits for the run's exec (with the note); two workspaces on
+  one cache each name their own tree; `clean` then `run`; the audit. Unit
+  tests: `runfiles_target`, `run_paths` (output tree, another command's
+  regular file, the symlink fallback, a symlink output, a source file), the
+  lock's wait and note. Updated: the runfiles tests' normalizers (the
+  output tree as `<OUT>`/`EXECROOT`), `/proc/self/exe` of `run`.
+* **Audit** (no action may read manifest targets during the graph). Every
+  spawn that takes a runfiles manifest as an input is listed under
+  `BAZEL_RS_AUDIT_MANIFEST_READERS=1`. Found: none in examples-frontend's
+  `build //...` (rules_js, 46 runfiles trees) nor in §2's workspace
+  (rules_python, rules_multirun); in the test suite three rules take one
+  (tests/runfiles_trees.rs `manifests`, tests/fixtures/unresolved_symlinks
+  `manifest_line`: `cut`/`grep` of the lines; tests/runfiles_shared_tree.rs's
+  audit case), none opens a target. Tools never get a manifest (their
+  runfiles are staged from the mapping). The ~/code canary should run with
+  the audit on.
+* **Measurements** (examples-frontend `frontend/` at bazelbuild/examples
+  efab5bd: rules_js, 9,445 actions, 46 runfiles trees; one private cache,
+  release builds: before = 0.5.20, after = this branch 74a742c5; `--jobs=8`,
+  `nice -n 19`, host shared; wall seconds, script
+  `/tmp/opencode/w/b101-p1-measure.sh`):
+
+  | | before | after |
+  |---|---|---|
+  | cold `build //...` | 73.6 | — |
+  | first `build //...` with the other binary | — | 7.2 (re-executes the 46 manifests and, as their key changed, the 46 trees: 139 internal processes, 9,306 hits) |
+  | no-op `build //...` (2nd–5th) | 1.55–1.64 | 1.55–1.62 |
+  | `run //next.js:next_js_binary -- --version` (2nd–5th, program included) | 0.36–0.41 | 0.38–0.41 |
+  | publication lock held by `run` (`run.relink` → `run.exec`, BAZEL_RS_TIMING) | — | 3–5 ms |
+  | what a hold from the graph's publication to the exec would have covered (`execute.graph` → `run.exec`) | — | 14–19 ms warm, 45 ms on the first run (snapshot save); a BES upload adds its own time |
+
+  Audit lines (`BAZEL_RS_AUDIT_MANIFEST_READERS=1`) on the upgrade build:
+  0. `next_js_binary`'s manifest: 169 lines, 68 generated targets in the
+  output tree, 98 unresolved-symlink link texts (rules_js package links).
+
 **Phase 1b — trees in X** (later, separately): tree links to X paths, keys
 without producer paths, no executable sibling — with the tree's `MANIFEST`
 link, its cache-hit checks and the snapshot codec handled explicitly.
