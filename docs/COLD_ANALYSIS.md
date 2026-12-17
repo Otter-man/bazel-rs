@@ -888,3 +888,121 @@ needs the coordinator to stop doing per-target work. In order:
   PyCompile nodes holding the shared runtime run by reference (the
   scheduler, action keys and snapshot codec accepting an input group in the
   middle of the order).
+
+## Symlinked sources looked up once, speculations on any free scratch engine (branch `cold-analysis`)
+
+docs/OSS_CORPUS.md recommendation 1 (corpus-rerun5): with every repository
+fetched, rules_py's cold `build --nobuild --keep_going //...` took 28.0 s on
+~6.5 cores against genuine's 10.5 s on ~23, and `BAZEL_RS_TIMING`'s
+`config_conditions` stage summed 251 s over 421,009 calls, more than the
+process's CPU time.
+
+**Reproduced** (`main` c437ee10, non-LTO; the A/B's method: one filled
+`--cache-dir` per binary, a fresh workspace copy at a new path per run, so no
+snapshot; `--jobs=8`, 6,144 MB): 27.9 s median, 182 s of CPU, 277,426
+configured targets. With `BAZEL_RS_EVAL_TIMELINE`, `BAZEL_RS_EVAL_STATS`,
+`BAZEL_RS_EVAL_SPECULATE_DEBUG`, `BAZEL_RS_T3_DEBUG` and temporary timers:
+
+- **What `config_conditions` waits on.** The stage times one CT1 attempt's
+  select() keys, nested work included: a key's config_setting is run in
+  place (`help_first`), and one with Starlark `flag_values` needs its
+  flags' `Ct2`, a speculative phase 2 on one of two scratch engines
+  (docs/EVALUATOR.md, "the CsMatch split"). Of the 5,565 speculations
+  (one per flag and configuration: rules_py analyzes ~90 configurations),
+  the scratch locks were waited for 175 s in total. `lock_scratch` blocked
+  on a slot fixed per thread when both were taken: from 3.5 to 6.2 s after
+  planning began 24 speculations queued behind one slot while the other
+  was free, and the process ran on 1.2 cores. The 421k calls are the CT1
+  attempts (352,884 nodes, 495,506 attempts); a key shared by many targets
+  is one CT1 node per configuration, evaluated once.
+- **Why that one speculation took 3.6 s.** `@bazel_tools//tools/cpp:compiler`
+  (FeatureFlagInfo from the C++ toolchain) plans the LLVM toolchain's
+  subtree, 3,753 entries, on its scratch engine; 2.8 s of it were 32,373
+  lookups of *symlinked* source files. `llvm++llvm+llvm-project` links its
+  directories, and a symlinked source was resolved again on every lookup
+  (`Engine::source_target`: the answer depends on the repositories
+  materialized so far): the observed `canonicalize` of the repository root,
+  the scan of the materialized roots for the link's owner, a second
+  `canonicalize` and the policy check, `RepositorySet::link_policy` itself
+  (it canonicalizes the blocked prefixes and the store), 180–280 µs each.
+- **The same lookups on the walk's workers.** A frozen walk's job resolves
+  the sources it reads itself (`SharedPrepare::source`), per job:
+  `libcxx_22_headers_files` (1,673 linked headers) took 380–500 ms in each
+  of 88 configurations, ~47–54 s of CPU per run in such natives, plus the
+  prepares of the rules reading them.
+- **What limits parallelism after that.** The pool is done ~9 s in; the
+  rest of phase 1 is the deferred flushes' pass-2 walks (14 s), bound by
+  the merge buffer's cursor (175,636 entries at ~32 µs each, and its waits
+  for jobs readied late), then the planning tail. Neither more scratch
+  engines (`BAZEL_RS_EVAL_SCRATCHES=8`) nor more deferred workers
+  (`BAZEL_RS_T3_DEFERRED_WORKERS=24`) nor `BAZEL_RS_SNAPSHOT=off` changed
+  the wall time before the fix.
+
+**What changed.**
+
+- `Engine::source_target` keeps a symlinked source's resolution
+  (`linked_sources`, a `SourceLookup`: path, missing/directory side,
+  observations) with the materialized-root list of the link policy it was
+  resolved under; a later lookup reuses it while
+  `RepositorySet::link_roots` returns that very `Arc` (`link_others` makes
+  a new list whenever a root is added, and only then), replaying what the
+  lookup observed. A lookup that raised a repository sentinel, noted an
+  order-dependent link decision (a hop into another repository's root) or
+  observed an order-dependent event (a taint, a supersession) is not kept
+  (`LinkedClean`).
+- `SharedPrepare::source` shares its lookups among the prepares of one
+  batch or frozen walk (`BatchMemos::sources`, single-flight): a stable
+  source as found, a symlinked one reused by a job whose own policy for
+  the label's repository holds the same root list. A hit replays the
+  observations and pushes the same `SharedRecord::sources` entry, so the
+  merge applies what it applied before.
+- `lock_scratch` takes whichever scratch slot is released first (a
+  condition variable notified when a slot is released), not a slot fixed
+  per thread.
+
+**Soundness.** A symlinked source's answer is a function of the file
+system and the link policy; the policy's blocked prefixes, store and
+`host_reads` are fixed for the command, its roots are the list compared by
+identity, so a reused answer is the one the lookup would compute now, as
+for the source-directory probes kept for the invocation (a file changed
+during the command is the same residual as theirs and as `source_targets`).
+A hit records what the miss observed (the memo rule of
+docs/ANALYSIS_SNAPSHOT_RECORDING.md: the `Captured` set replayed into the
+hitting frame or the recorder); the observations are order-free (else not
+kept), and the recorder is a set keyed by (path, op). A hit skips
+`RepositorySet::root` of the label's repository, as a `source_targets` hit
+does for a stable source: the miss demanded it, so it is materialized and
+counts. Nothing is ordered differently: a worker's lookup is applied at the
+entry's merge as before, the coordinator's where it looks up. Which scratch
+engine a speculation runs on was already whichever was free; its
+FeatureFlagInfo is checked against the planned one at the flush either way.
+
+**Measured** (alternating rounds, fresh workspace copies, the filled store
+kept; non-LTO builds of main and the branch):
+
+| project | main (s; CPU s; MB) | branch (s; CPU s; MB) |
+|---|---|---|
+| rules_py, 3 rounds | 27.86 (26.98–29.53); 182.5; 3,867 | 21.77 (21.36–21.91); 139.1; 3,770 |
+| OpenROAD, 5 rounds | 18.00 (17.30–23.37); 172.6; 3,765 | 18.32 (17.55–23.12); 173.8; 3,768 |
+
+rules_py: the compiler flag's speculation 3.6 → 1.1 s, no stall, natives'
+CPU down ~45 s. OpenROAD has no such sources (unchanged; its wall time
+follows the host's load: 17–23 s in both). Four scratch engines gave
+rules_py another 0.8 s for 21 s more CPU (not taken); 24 deferred workers
+made OpenROAD slower (20.5–23.3 against 16.9–17.9 s, +250 MB). The first
+runs after filling a store are slower for both binaries (OpenROAD ~23 s):
+the store's fresh trees settle their manifests' fingerprints over the next
+runs, so a "repositories fetched" A/B should drop them.
+
+Identity (the same workspace path for both binaries, `BAZEL_RS_DUMP_ACTIONS=1`,
+`BAZEL_RS_SNAPSHOT=record` with its dump): stdout, the action dump (rules_py
+3,309,792 lines), the rest of stderr and the recorded observations (without
+the fresh copy's stat keys) identical to main's. One of three main runs of
+rules_py recorded 11 more observations (a direct repository's `file/BUILD`
+package and its spec's selection read; the other two main runs and every
+branch run did not): main's own variance.
+
+Next (in order): the pass-2 walk's cursor (rules_py's 277k entries merged
+at ~32 µs each: the natives' fast merge and the jobs readied by a native's
+merge); the speculations' throughput on OpenROAD (521 flag phase 2s, the
+two scratch engines busy for 2 s); then the planning tail.

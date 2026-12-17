@@ -560,3 +560,36 @@ fn commit_package(
     }
     engine.packages.insert(package.clone(), Arc::clone(rules));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A speculation waiting for a scratch engine takes whichever slot is
+    /// released first (it waited for one slot fixed per thread: behind a
+    /// long speculation while another slot was free).
+    #[test]
+    fn a_waiting_speculation_takes_the_first_slot_released() {
+        let slots: Vec<std::sync::Mutex<Option<Scratch>>> =
+            (0..2).map(|_| std::sync::Mutex::new(None)).collect();
+        for _ in 0..8 {
+            let long = lock_scratch(&slots);
+            let short = lock_scratch(&slots);
+            std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| drop(lock_scratch(&slots)));
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                assert!(!waiter.is_finished(), "both slots are taken");
+                drop(short);
+                let started = std::time::Instant::now();
+                while !waiter.is_finished()
+                    && started.elapsed() < std::time::Duration::from_secs(10)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let took = waiter.is_finished();
+                drop(long);
+                assert!(took, "the waiter did not take the released slot");
+            });
+        }
+    }
+}

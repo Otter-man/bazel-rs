@@ -11245,6 +11245,40 @@ mod tests {
         );
     }
 
+    /// The engines' symlinked-source memos key on [`RepositorySet::link_roots`]
+    /// (`Engine::source_target`): the policy's very list, the same `Arc`
+    /// as long as no root is added, a new one once one is.
+    #[test]
+    fn link_roots_is_the_policys_list_until_a_root_is_added() {
+        let f = Fixture::new();
+        f.write("BUILD", "");
+        f.write(
+            "rules.bzl",
+            "def implementation(ctx):\n    ctx.file('BUILD.bazel', '')\nR = repository_rule(implementation)\n",
+        );
+        f.write(
+            "MODULE.bazel",
+            "r=use_repo_rule('//:rules.bzl','R')\nr(name='early')\nr(name='late')\n",
+        );
+        let set = RepositorySet::new(f.0.clone());
+        let canonical = |name: &str| {
+            set.parse(&format!("@{name}//:BUILD.bazel"), "", "")
+                .unwrap()
+                .repository
+        };
+        let (early, late) = (canonical("early"), canonical("late"));
+        set.root(&early).unwrap();
+        let first = set.link_roots().unwrap();
+        assert!(Arc::ptr_eq(&first, &set.link_roots().unwrap()));
+        assert!(Arc::ptr_eq(&first, &set.link_policy("").others));
+        assert!(!first.iter().any(|(name, _)| name == &*late));
+        set.root(&late).unwrap();
+        let second = set.link_roots().unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(second.iter().any(|(name, _)| name == &*late));
+        assert!(Arc::ptr_eq(&second, &set.link_policy("").others));
+    }
+
     /// W6R: while the analysis snapshot records, the link policy holds the
     /// roots as the sequential engine sees them — a root a worker's probe
     /// published is not among them until the sequential engine obtains it
