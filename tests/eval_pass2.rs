@@ -807,7 +807,11 @@ listing = rule(implementation = _listing, attrs = {"srcs": attr.label_list(allow
     .unwrap();
     fs::create_dir(ws.path().join("realdir")).unwrap();
     for i in 0..12 {
-        fs::write(ws.path().join(format!("realdir/f{i}.txt")), format!("{i}\n")).unwrap();
+        fs::write(
+            ws.path().join(format!("realdir/f{i}.txt")),
+            format!("{i}\n"),
+        )
+        .unwrap();
     }
     std::os::unix::fs::symlink("realdir", ws.path().join("shared")).unwrap();
     compare(&ws, &["//:linked_all"], |success, text| {
