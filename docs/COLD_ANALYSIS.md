@@ -1017,3 +1017,108 @@ Next (in order): the pass-2 walk's cursor (rules_py's 277k entries merged
 at ~32 µs each: the natives' fast merge and the jobs readied by a native's
 merge); the speculations' throughput on OpenROAD (521 flag phase 2s, the
 two scratch engines busy for 2 s); then the planning tail.
+
+## The pass-2 cursor (branch `cold-analysis2`)
+
+A deferred pass-2 walk merges its entries on one thread, the cursor
+(`Engine::buffered_walk`): at each plan index it applies the tape's tracker
+ops due there, flushes the delegations planned so far, claims the entry
+(running it itself when no worker took it, else waiting for its job) and
+merges what the job published. Workers analyze ahead; the cursor is the
+only writer of the planning state.
+
+**Profile** (main `ea147ab9`, non-LTO build, region timers on the cursor
+loop, warm filled store, `build --nobuild //...`). rules_py's largest walk
+is 175,636 entries in 5.9 s (~33 µs each); OpenROAD's only large walk is
+65,384 entries in 5.7–6.1 s:
+
+| cursor region | rules_py ms | OpenROAD ms | class |
+|---|---|---|---|
+| claim: waiting for running jobs (and ~0.4 s of entries it runs itself) | 2,380 | 3,330–3,610 | wait |
+| tracker replay (`eval_pass2_track`) | 1,040–1,080 | 760–820 | sequential, per-op cost |
+| `flush_delegations` | 680 | 66 | needless |
+| Starlark (non-fast) merges | 710 | 1,100–1,150 | sequential |
+| fast native merges | 630 | 220–240 | sequential |
+| keep-going, publish, turn bookkeeping, lowerings | ~300 | ~200 | sequential |
+
+- **Waits.** The cursor idles in `claim` while the job of the entry it
+  needs still runs. Most of these jobs were dispatched late: an entry no
+  worker could publish is readied for its dependents only by its merge on
+  the cursor. On rules_py these are 104 `cc_build_info` entries per run
+  (workspace status: "fallback delta_workspace_status") and ~1,000 aspect
+  jobs without a delta (`@llvm//runtimes/glibc`, glibc 2.28, libunwind,
+  libcxx, compiler-rt). Each one starts a chain (toolchain, kernel and glibc
+  headers, `compiler-rt:builtins`, libcxx) that the cursor reaches 20–130 ms
+  later, once in each of ~88 configurations. A cheaper merge shortens
+  these waits only in part: with snapshots off, the replay region is gone
+  (−1.0 s) and the claim waits grow by 0.4 s.
+- **Sequential merges.** Merges stay on the cursor. They land observations
+  (`observed_fs::commit`), memos, `dry`, providers and runfiles, the
+  artifact index stamps and producers, action registration, prints and
+  console output. All of these depend on plan order: print order, action
+  keys, which owner wins a duplicate output, the recorded observation
+  order, and the restart modes' replays. Inside the fast native merge no
+  part costs more than ~110 ms (results lookup 88, owner 77, parts and
+  inserts 108, registered artifacts 108, `dry` 68). These are hash-map
+  inserts of plan-ordered state with nothing left to precompute.
+- **Tracker replay** (the incremental-analysis recording) must also run in
+  walk order: the tape's ops due before an entry, then the entry's merge's
+  own tracker events, so the recording is the sequential engine's. Its cost
+  is per op: 4.75 M `Access` (536 ms), 775 k `Reach` (389 ms), 251 k
+  `Source` (140 ms). Each op rebuilds its `ScopeContext` from the replay's
+  scope stack and installs it into four thread-locals. An `Access`
+  hashes the label's repository and package to find its package id. A
+  `Reach` hashes the whole key identity to find the tracker's id. A
+  `Source` clones its key identity first. With snapshots off (no
+  recording) rules_py's wall time is 3.5–4 s shorter, and ~1.5 s of that is
+  this replay across walks.
+- **`flush_delegations`** runs at every step. It is a `retain` over the
+  pending delegations (requested keys that wait for the key a rule
+  transition analyzed them under), with a `dry` lookup for each. On rules_py
+  that is 175,637 flushes over 87 pending on average (576 delegations in
+  all), 15.3 M lookups, and almost none of them finds its owner.
+
+**Changes** (none moves state off the cursor; both remove per-step work
+the cursor did for nothing):
+
+1. *Delegations flushed when an owner arrived.* `dry` becomes a map that
+   notes whether a key it was asked to watch was inserted. The pending
+   delegations' owners are watched. The `retain` pass runs only when that
+   happened since the last pass, or when the scan added new delegations;
+   otherwise the pass would flush nothing. Soundness: `dry` only grows, and
+   its every mutation is an insert through the wrapper (it has no
+   `DerefMut`; the compiler finds each writer). After a pass, every pending
+   delegation's owner was absent when the pass visited it. An owner can
+   appear later only through an insert, and the pass's own inserts count
+   too, which covers a delegation whose owner is another one's requested
+   key. So a skipped pass is exactly a pass that would have flushed nothing.
+   The order of the flushed delegations and of `delegated_keys` is
+   unchanged.
+2. *Cheaper tracker ops.* The replay keeps the `ScopeContext` of its scope
+   stack, recomputed only at `ScopeEnter`/`ScopeExit`. It looks up each
+   interned label's package id and each interned key's tracker id once per
+   tracker: ids are only ever appended. The cache is tied to the tracker
+   instance, and `Tracker::compact` makes a new instance, so a key reached
+   after compaction gets a new id as before. A `Source` reaches by
+   reference. The tracker receives the same calls in the same order with
+   the same values; only lookups are skipped.
+
+**Not changed:** the waits. These would move work to workers: worker
+deltas for aspect jobs (`BAZEL_RS_T3_ASPECT_DELTAS=1`, which already exists:
+rules_py's claim waits 2.25 → 1.77 s, walk 6.17 → 5.60 s, wall within noise
+on OpenROAD), and a workspace-status delta for `cc_build_info`. A tracker
+fed in order on its own thread would be a larger refactor: every
+`track_with` caller and every tracker read on the cursor.
+
+**OpenROAD.** Its walk is wait-bound: claim waits are 3.3–3.6 s of ~5.9 s.
+Of its 521 flag speculations, four are expensive: the compiler flags
+`@bazel_tools//tools/cpp:compiler` and `@rules_cc//cc/compiler:compiler` in
+two configurations, which plan 6.3 k, 6.2 k, 2.3 k and 2.3 k scratch entries
+in 1.17, 1.16, 0.41 and 0.38 s. They hold the two scratch engines for most
+of their 4.2 s busy time, and speculations summed 8.6 s waiting for a slot.
+A third scratch engine was slower (22.66 against 18.16 s, 3 rounds). One
+run stalled 2 s with every core idle: the coordinator waited in
+`Speculations::take` for `rules_pycross_internal`, whose venv is created
+again at each new workspace path. That stall explains part of OpenROAD's
+17–23 s spread. Changes 1 and 2 only shorten its cursor (its replay is
+0.8 s).
