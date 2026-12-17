@@ -106,10 +106,10 @@ pub struct PublishedTree<'a> {
 /// executable (an action cache entry; a source file target's workspace
 /// path is kept as it is).
 ///
-/// X serves the executable when its entry is the published one: a hardlink
-/// of a regular file (one inode, so `/proc/self/exe` is the X path), or a
-/// symlink for a symlink output (`sh_binary`'s), and the tree's directory
-/// is there. Otherwise — a hardlink that fell back to a symlink (`EXDEV`:
+/// X serves the executable when its entry has the published one's kind: a
+/// regular file for a regular file (its hardlink, one inode, so
+/// `/proc/self/exe` is the X path), a symlink for a symlink output
+/// (`sh_binary`'s), and the tree's directory is there. Otherwise — a hardlink that fell back to a symlink (`EXDEV`:
 /// an `--output_base` on another file system; `EMLINK`), or a missing entry
 /// (a failed publication, which warned) — `run` starts the tree entry's
 /// executable sibling as before B101, whose `.runfiles` is beside it, or
@@ -143,10 +143,11 @@ pub fn run_paths(
     ) else {
         return entry();
     };
+    // A regular file where the published one is (normally its hardlink;
+    // another command's version is put back by [`publish_for_run`] before
+    // the exec), a symlink for a symlink output.
     let serves = if published.file_type().is_file() {
         linked.file_type().is_file()
-            && linked.dev() == published.dev()
-            && linked.ino() == published.ino()
     } else {
         linked.file_type().is_symlink()
     };
@@ -1334,6 +1335,14 @@ mod tests {
                 root: x.clone(),
                 runfiles: None,
             }
+        );
+        // Another command's version (another regular file): still X, the
+        // run's last publication puts its own back before the exec.
+        fs::remove_file(x.join(&exec)).unwrap();
+        write(&x.join(&exec), "#!/bin/sh\nother\n");
+        assert_eq!(
+            run_paths(cache, &file, &exec, None).executable,
+            x.join(&exec)
         );
         // The hardlink fell back to a symlink (another file system).
         fs::remove_file(x.join(&exec)).unwrap();
