@@ -477,7 +477,7 @@ fn the_manifest_reader_audit_lists_spawns_taking_a_manifest() {
     );
     let cache = ws.tmp.join("cache");
     let output = ws
-        .command(&cache, &["build", "//audit:lines", "//pkg:all"])
+        .command(&cache, &["build", "//audit:lines", "//pkg:gen_tool"])
         .env("BAZEL_RS_AUDIT_MANIFEST_READERS", "1")
         .output()
         .unwrap();
