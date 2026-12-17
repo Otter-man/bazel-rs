@@ -19,7 +19,7 @@ it, runfiles manifests name paths in it, and `bazel run` starts the
 executable there. A program therefore finds another generated output
 **beside a path it resolved** — `$(dirname "${BASH_SOURCE[0]}")/docs-out`,
 `$(dirname "$(readlink -f "$0")")/x`, `/proc/self/exe`'s directory,
-`${RUNFILES_DIR}_manifest`, node resolving a package by its realpath and
+`$0.runfiles_manifest`, node resolving a package by its realpath and
 looking for its dependencies next to it — whenever that output is in the
 tree.
 
@@ -63,7 +63,7 @@ is set — and multirun's bash launcher sets it), `multi` (the same through a
 | `manifest_lookup`: MANIFEST target of `_main/pkg/typedoc_copy` | `<OB>/execroot/_main/bazel-out/…/typedoc_copy`; siblings found ×3 | `<C>/actions/<K symlink>/outputs/bazel-out/…/typedoc_copy`; **missing ×3** |
 | `multi_direct` (the ~/code case) | `$0` = `<OB>/execroot/_main/bazel-out/…/typedoc_copy`; found ×3 | `$0` = per-action entry; **missing ×3** |
 | `multi` (`command()` wrapper, bash `rlocation`) | `$0` = `…/multi.bash.runfiles/_main/pkg/typedoc_copy`; docs-out, plain found (runfiles), other missing | the same (through the tree entry) |
-| `RUNFILES_MANIFEST_FILE` exported by runfiles.bash in `multi*` | `…/multi.bash.runfiles_manifest` (`${RUNFILES_DIR}_manifest` exists) | `…/multi.bash.runfiles/MANIFEST` (no `_manifest` beside the tree entry's directory) |
+| `RUNFILES_MANIFEST_FILE` set by runfiles.bash in `multi*` (`$0.runfiles_manifest` if it exists, else `$0.runfiles/MANIFEST`) | `…/multi.bash.runfiles_manifest` | `…/multi.bash.runfiles/MANIFEST`: no `<exe>.runfiles_manifest` beside the tree entry's executable |
 | tests: `BASH_SOURCE` (a runfiles path) siblings | found, found, missing (runfiles only) | the same (B15: the test's own execution root) |
 | `gen_probe_test`: `readlink -f $0` siblings | resolves into the real `<OB>/execroot`: found ×3 | resolves into the test's execution root: found, found, missing |
 | `sh_probe_test`/`typedoc_copy`: `readlink -f $0` | `<WS>/pkg/probe.sh` (missing ×3) | the same under tests and manifest lookups; under `run` the tree entry's hardlink |
@@ -123,7 +123,7 @@ root) already behave.
 ## 4. Requirements
 
 * **R1 reachability.** Every path a runfiles lookup yields — a manifest
-  target, a tree link, `run`'s `$0`, `/proc/self/exe`, `${RUNFILES_DIR}_manifest`
+  target, a tree link, `run`'s `$0`, `/proc/self/exe`, `$0.runfiles_manifest`
   — lies in a directory that holds what Bazel's would: the outputs the
   workspace built (at least this command's), at their exec paths.
 * **R2 parity.** Manifest bytes and tree links equal genuine's after
