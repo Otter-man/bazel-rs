@@ -785,9 +785,13 @@ impl SharedPrepare<'_> {
         } else {
             (lookup(), None)
         };
+        // A symlinked one not in the publication-proof mode (its policies
+        // hold no roots: a new empty list each time, never reused).
         let roots = match (clean.end(recorded.as_ref()), &found, roots) {
             (true, Ok((_, true)), _) => None,
-            (true, Ok((_, false)), Some(roots)) => Some(Some(roots)),
+            (true, Ok((_, false)), Some(roots)) if repositories.link_roots().is_some() => {
+                Some(Some(roots))
+            }
             _ => return (found, side, None),
         };
         let keep = found.as_ref().ok().map(|(path, _)| super::SourceLookup {
@@ -1026,8 +1030,12 @@ impl Engine {
             views,
             identities,
             output_groups,
-            sources: _,
+            sources,
         } = memos;
+        // The walk's source lookups (their observations reached the
+        // recording with the jobs that used them): freed on the planning
+        // dropper thread.
+        super::drop_elsewhere(sources);
         let tracking = self.tracking();
         let identities_into = |target_identities: &mut TargetIdentities| {
             let identities = identities.into_filled();

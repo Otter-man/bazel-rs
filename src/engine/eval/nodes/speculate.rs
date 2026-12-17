@@ -134,8 +134,8 @@ pub(crate) fn scratch_slots() -> usize {
 static RELEASED: (std::sync::Mutex<()>, std::sync::Condvar) =
     (std::sync::Mutex::new(()), std::sync::Condvar::new());
 
-/// A scratch engine's slot held by a speculation; dropped, it wakes a
-/// speculation waiting for a slot.
+/// A scratch engine's slot held by a speculation; dropped, it wakes the
+/// speculations waiting for a slot.
 struct ScratchGuard<'a>(Option<std::sync::MutexGuard<'a, Option<Scratch>>>);
 
 impl std::ops::Deref for ScratchGuard<'_> {
@@ -159,11 +159,13 @@ impl Drop for ScratchGuard<'_> {
     fn drop(&mut self) {
         drop(self.0.take());
         // Under the lock a waiter checks the slots with: no lost wakeup.
+        // Every waiter (one static for every evaluation's slots: one woken
+        // alone may wait for another evaluation's).
         let _released = RELEASED
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        RELEASED.1.notify_one();
+        RELEASED.1.notify_all();
     }
 }
 
@@ -191,8 +193,7 @@ fn lock_scratch(slots: &[std::sync::Mutex<Option<Scratch>>]) -> ScratchGuard<'_>
         if let Some(guard) = free() {
             return ScratchGuard(Some(guard));
         }
-        // (Bounded: a notification another evaluation's release took is
-        // no lost wakeup either.)
+        // (Bounded besides.)
         released = RELEASED
             .1
             .wait_timeout(released, std::time::Duration::from_millis(50))

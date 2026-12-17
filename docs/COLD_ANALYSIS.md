@@ -946,10 +946,17 @@ configured targets. With `BAZEL_RS_EVAL_TIMELINE`, `BAZEL_RS_EVAL_STATS`,
   resolved under; a later lookup reuses it while
   `RepositorySet::link_roots` returns that very `Arc` (`link_others` makes
   a new list whenever a root is added, and only then), replaying what the
-  lookup observed. A lookup that raised a repository sentinel, noted an
-  order-dependent link decision (a hop into another repository's root) or
-  observed an order-dependent event (a taint, a supersession) is not kept
-  (`LinkedClean`).
+  lookup observed. A lookup that raised a repository sentinel, took an
+  order-dependent link decision (a hop into another live repository's
+  root: `repository_demand::order_dependent_notes` counts them on every
+  thread, so one the coordinator made outside the recording is not kept
+  and a scratch engine's later lookup, on a no-demand thread, notes it
+  again and leaves its node to the sequential pass) or observed an
+  order-dependent event (a taint, a supersession) is not kept
+  (`LinkedClean`); nor is any in the publication-proof mode (its policies
+  hold no roots). A frozen walk's engine starts without the table (its
+  workers never read it: shared, the coordinator's next insert would copy
+  it).
 - `SharedPrepare::source` shares its lookups among the prepares of one
   batch or frozen walk (`BatchMemos::sources`, single-flight): a stable
   source as found, a symlinked one reused by a job whose own policy for
@@ -957,8 +964,8 @@ configured targets. With `BAZEL_RS_EVAL_TIMELINE`, `BAZEL_RS_EVAL_STATS`,
   observations and pushes the same `SharedRecord::sources` entry, so the
   merge applies what it applied before.
 - `lock_scratch` takes whichever scratch slot is released first (a
-  condition variable notified when a slot is released), not a slot fixed
-  per thread.
+  condition variable every release notifies, all waiters: it is shared by
+  every evaluation's slots), not a slot fixed per thread.
 
 **Soundness.** A symlinked source's answer is a function of the file
 system and the link policy; the policy's blocked prefixes, store and

@@ -3512,27 +3512,27 @@ pub(crate) struct SourceLookup {
 }
 
 /// Whether a source lookup may be kept for later ones
-/// ([`SourceLookup`]): it raised no repository sentinel, noted no
-/// order-dependent link decision (a hop into another repository's root)
-/// and observed nothing whose effect depends on the order it reaches the
-/// recording in (a taint, a supersession).
+/// ([`SourceLookup`]): it raised no repository sentinel, took no
+/// order-dependent link decision (a hop into another repository's root:
+/// counted on any thread, `repository_demand::order_dependent_notes`, so a
+/// no-demand thread's later lookup notes it again) and observed nothing
+/// whose effect depends on the order it reaches the recording in (a taint,
+/// a supersession).
 pub(crate) struct LinkedClean {
     sentinels: u64,
-    earlier: bool,
+    notes: u64,
 }
 
 impl LinkedClean {
     pub(crate) fn begin() -> Self {
         Self {
             sentinels: crate::repository_demand::sentinels_raised(),
-            earlier: crate::repository_demand::take_order_dependent(),
+            notes: crate::repository_demand::order_dependent_notes(),
         }
     }
 
     pub(crate) fn end(self, recorded: Option<&Option<Arc<crate::observed_fs::Captured>>>) -> bool {
-        let noted = crate::repository_demand::take_order_dependent();
-        crate::repository_demand::restore_order_dependent(self.earlier || noted);
-        !noted
+        crate::repository_demand::order_dependent_notes() == self.notes
             && crate::repository_demand::sentinels_raised() == self.sentinels
             && recorded
                 .and_then(Option::as_ref)
@@ -5163,9 +5163,12 @@ impl Engine {
         } else {
             (lookup(), None)
         };
+        // (Not in the publication-proof mode: its policies hold no roots,
+        // a new empty list each time, so the entry would never be hit.)
         if clean.end(recorded.as_ref())
             && let Ok((path, false)) = &found
             && let Some(roots) = roots
+            && self.repositories.link_roots().is_some()
         {
             self.linked_sources.insert(
                 label.clone(),
@@ -19273,6 +19276,73 @@ m = macro(implementation=emit)
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// `Engine::source_target`'s symlinked-source memo never keeps a
+    /// lookup whose link hops into another live repository's root (an
+    /// order-dependent decision), whatever thread made it: outside the
+    /// recording window, on the coordinator (no no-demand mode), nothing
+    /// else marks it. So a fork's lookup on a no-demand thread (a scratch
+    /// engine's speculation on the pool) notes it again and its node is
+    /// handed back to the sequential pass, as without the memo. A link
+    /// within its own repository is kept.
+    #[test]
+    fn a_symlinked_source_hopping_into_another_live_root_is_never_kept() {
+        let f = Fixture::new();
+        f.write("BUILD", "");
+        // `data` is a local module (its root a workspace directory, not a
+        // store tree, which would anchor the link in any order).
+        f.write("data_dir/MODULE.bazel", "module(name = 'data')\n");
+        f.write("data_dir/BUILD.bazel", "exports_files(['file.txt'])\n");
+        f.write("data_dir/file.txt", "data");
+        f.write(
+            "rules.bzl",
+            concat!(
+                "def _linker(ctx):\n",
+                "    ctx.file('BUILD.bazel', 'exports_files([\"hop.txt\", \"inner.txt\"])')\n",
+                "    ctx.file('real.txt', 'real')\n",
+                "    ctx.symlink(ctx.attr.target, 'hop.txt')\n",
+                "    ctx.symlink('real.txt', 'inner.txt')\n",
+                "linker = repository_rule(_linker, attrs = {'target': attr.label()})\n",
+            ),
+        );
+        f.write(
+            "MODULE.bazel",
+            concat!(
+                "bazel_dep(name = 'data')\n",
+                "local_path_override(module_name = 'data', path = 'data_dir')\n",
+                "linker = use_repo_rule('//:rules.bzl', 'linker')\n",
+                "linker(name = 'linker', target = '@data//:file.txt')\n",
+            ),
+        );
+        let mut engine = Engine::new(f.0.clone());
+        let label = |name: &str| {
+            engine
+                .repositories
+                .parse(&format!("@linker//:{name}"), "", "")
+                .unwrap()
+        };
+        let (hop, inner) = (label("hop.txt"), label("inner.txt"));
+        // The coordinator's lookups.
+        let _ = crate::repository_demand::take_order_dependent();
+        for source in [&hop, &inner] {
+            assert!(
+                matches!(engine.target(source), Ok(Target::Source(_))),
+                "{source}"
+            );
+        }
+        assert!(engine.linked_sources.contains_key(&inner), "kept");
+        assert!(!engine.linked_sources.contains_key(&hop), "not kept");
+        // A scratch engine's (a fork, on a no-demand thread).
+        let mut fork = engine.fork_for_verify();
+        let _no_demand = crate::repository_demand::no_demand();
+        assert!(matches!(fork.target(&inner), Ok(Target::Source(_))));
+        assert!(!crate::repository_demand::take_order_dependent());
+        assert!(matches!(fork.target(&hop), Ok(Target::Source(_))));
+        assert!(
+            crate::repository_demand::take_order_dependent(),
+            "the hop is noted again"
+        );
     }
 
     /// A workspace whose `//:top` depends on `//:leaf` in the target and

@@ -527,7 +527,13 @@ impl Engine {
             deferred_duplicates: self.deferred_duplicates.clone(),
             source_directories: self.source_directories.clone(),
             source_dir_probes: self.source_dir_probes.clone(),
-            linked_sources: self.linked_sources.clone(),
+            // A frozen walk's workers never read it (no `&mut` lookup):
+            // shared, the coordinator's next insert would copy it whole.
+            linked_sources: if phase2_tables {
+                self.linked_sources.clone()
+            } else {
+                Default::default()
+            },
             compact_repo_mapping: self.compact_repo_mapping,
             run_under: self.run_under.clone(),
             output_selection: self.output_selection.clone(),

@@ -130,16 +130,29 @@ thread_local! {
     /// Set when this no-demand thread took a materialization-order-dependent
     /// link decision ([`note_order_dependent`]).
     static ORDER_DEPENDENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Every such decision this thread took, in any mode
+    /// ([`order_dependent_notes`]).
+    static ORDER_DEPENDENT_NOTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Record that a link resolution on this thread depended on the
 /// repositories materialized so far (a hop into another repository's root,
 /// or a refusal a later materialization could lift); only no-demand
-/// threads record it ([`take_order_dependent`], [`order_dependent`]).
+/// threads record it ([`take_order_dependent`], [`order_dependent`]). It is
+/// counted on every thread ([`order_dependent_notes`]).
 pub fn note_order_dependent() {
+    ORDER_DEPENDENT_NOTES.with(|notes| notes.set(notes.get() + 1));
     if no_demand_active() {
         ORDER_DEPENDENT.with(|flag| flag.set(true));
     }
+}
+
+/// How many order-dependent link decisions this thread took so far,
+/// whether or not it runs in no-demand mode: a memo comparing it around a
+/// lookup keeps no such decision (`engine::LinkedClean`), so a no-demand
+/// thread's later lookup notes it again.
+pub fn order_dependent_notes() -> u64 {
+    ORDER_DEPENDENT_NOTES.with(std::cell::Cell::get)
 }
 
 /// Whether this thread recorded an order-dependent link decision since the
