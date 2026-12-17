@@ -77,6 +77,102 @@ pub fn output_path_below(output_base: &Path) -> PathBuf {
     execution_root_below(output_base).join("bazel-out")
 }
 
+/// Where `run` starts a target ([`run_paths`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunPaths {
+    /// The program (`$0`).
+    pub executable: PathBuf,
+    /// `BUILD_EXECROOT`.
+    pub root: PathBuf,
+    /// `<exe>.runfiles`, when the target has a runfiles tree.
+    pub runfiles: Option<PathBuf>,
+}
+
+/// The run target's tree as the scheduler published it: the tree entry's
+/// `<exe>.runfiles` directory, its executable sibling and its root
+/// (crate::engine::RunRunfiles).
+#[derive(Clone, Copy, Debug)]
+pub struct PublishedTree<'a> {
+    pub directory: &'a Path,
+    pub executable: &'a Path,
+    pub root: &'a Path,
+}
+
+/// Where `run` starts a target (B101, docs/RUNFILES_SHARED_TREE.md): in the
+/// workspace's output tree X, like genuine's `<output_base>/execroot/_main`
+/// — `$0` = `X/<exec path>`, its `.runfiles` (and `.runfiles_manifest`,
+/// `.repo_mapping`) beside it, `BUILD_EXECROOT` = X — so a program finds
+/// the other outputs beside its own path. `executable` is the published
+/// executable (an action cache entry; a source file target's workspace
+/// path is kept as it is).
+///
+/// X serves the executable when its entry is the published one: a hardlink
+/// of a regular file (one inode, so `/proc/self/exe` is the X path), or a
+/// symlink for a symlink output (`sh_binary`'s), and the tree's directory
+/// is there. Otherwise — a hardlink that fell back to a symlink (`EXDEV`:
+/// an `--output_base` on another file system; `EMLINK`), or a missing entry
+/// (a failed publication, which warned) — `run` starts the tree entry's
+/// executable sibling as before B101, whose `.runfiles` is beside it, or
+/// the published executable itself.
+pub fn run_paths(
+    cache: &Path,
+    executable: &Path,
+    executable_exec: &Path,
+    tree: Option<PublishedTree<'_>>,
+) -> RunPaths {
+    let root = execution_root(cache);
+    let entry = || match tree {
+        Some(tree) => RunPaths {
+            executable: tree.executable.to_path_buf(),
+            root: tree.root.to_path_buf(),
+            runfiles: Some(tree.directory.to_path_buf()),
+        },
+        None => RunPaths {
+            executable: executable.to_path_buf(),
+            root: root.clone(),
+            runfiles: None,
+        },
+    };
+    if exec_path(&cache.join("actions"), executable).is_none() {
+        return entry();
+    }
+    let in_tree = root.join(executable_exec);
+    let (Ok(published), Ok(linked)) = (
+        fs::symlink_metadata(executable),
+        fs::symlink_metadata(&in_tree),
+    ) else {
+        return entry();
+    };
+    let serves = if published.file_type().is_file() {
+        linked.file_type().is_file()
+            && linked.dev() == published.dev()
+            && linked.ino() == published.ino()
+    } else {
+        linked.file_type().is_symlink()
+    };
+    let runfiles = match tree {
+        Some(tree) => {
+            let Ok(relative) = tree.directory.strip_prefix(tree.root) else {
+                return entry();
+            };
+            let directory = root.join(relative);
+            if !directory.is_dir() {
+                return entry();
+            }
+            Some(directory)
+        }
+        None => None,
+    };
+    if !serves {
+        return entry();
+    }
+    RunPaths {
+        executable: in_tree,
+        root,
+        runfiles,
+    }
+}
+
 /// The outcome of one [`publish`].
 #[derive(Debug, Default)]
 pub struct Published {
@@ -109,14 +205,7 @@ pub fn publish(
     results: &BTreeMap<String, ActionResult>,
     runfiles_trees: &HashSet<String>,
 ) -> Published {
-    let start = SystemTime::now();
-    let root = execution_root(cache);
     let actions = cache.join("actions");
-    let mut tree = Tree {
-        root: root.clone(),
-        verified: HashSet::new(),
-        published: Published::default(),
-    };
     // (exec path, source) in result order.
     let mut wanted: Vec<(PathBuf, PathBuf)> = Vec::new();
     for (id, result) in results {
@@ -135,12 +224,141 @@ pub fn publish(
             }
         }
     }
+    let lock = lock_publication(cache);
+    let mut published = publish_wanted(cache, &wanted);
+    if let Err(error) = lock {
+        published.error.get_or_insert(error);
+    }
+    published
+}
+
+/// What `run` executes, linked again right before it execs (B101,
+/// docs/RUNFILES_SHARED_TREE.md): its published outputs (the executable, a
+/// runfiles tree's directory, the other `run` artifacts and every generated
+/// runfile; anything outside the action cache is skipped), each at its exec
+/// path, under the publication lock, which the caller keeps until the exec
+/// closes it (`O_CLOEXEC`). Another command of the workspace may have
+/// published other versions since this command's [`publish`]; this puts
+/// back what the run's manifest and paths name, and holds the tree until
+/// the program starts — genuine's server lock guarantees the same before its
+/// client execs. Usually every entry is unchanged (the record's shortcut).
+pub fn publish_for_run<'a>(
+    cache: &Path,
+    outputs: impl IntoIterator<Item = &'a Path>,
+) -> (Published, Option<PublicationLock>) {
+    let actions = cache.join("actions");
+    let wanted: Vec<(PathBuf, PathBuf)> = outputs
+        .into_iter()
+        .filter_map(|output| Some((exec_path(&actions, output)?, output.to_path_buf())))
+        .collect();
+    match lock_publication(cache) {
+        Ok(lock) => (publish_wanted(cache, &wanted), Some(lock)),
+        Err(error) => {
+            let mut published = publish_wanted(cache, &wanted);
+            published.error.get_or_insert(error);
+            (published, None)
+        }
+    }
+}
+
+/// The output tree's publication lock (`<state>/execroot.lock`, B101):
+/// held exclusively while a command links outputs into the tree, and by
+/// `run` from its last publication until it execs, so a concurrent command
+/// of the same workspace never relinks a path between the two (genuine
+/// runs one command per output base). Released when dropped, on exec
+/// (the file is `O_CLOEXEC`) or at exit. `clean` needs none: it holds the
+/// output base lock exclusively.
+#[derive(Debug)]
+pub struct PublicationLock {
+    file: fs::File,
+}
+
+impl Drop for PublicationLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.file);
+    }
+}
+
+/// The publication lock's file name in the state directory.
+pub const PUBLICATION_LOCK: &str = "execroot.lock";
+
+/// How long a command waits for the publication lock before it says so.
+const LOCK_NOTE_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Take the publication lock of this process's workspace (its state
+/// directory, crate::worktree::state_directory), waiting for another
+/// holder (a note after [`LOCK_NOTE_AFTER`]).
+pub fn lock_publication(cache: &Path) -> Result<PublicationLock, String> {
+    lock_publication_file(
+        &crate::worktree::state_directory(cache).join(PUBLICATION_LOCK),
+        &mut |path| {
+            crate::note!(
+                "bazel-rs: waiting for another command of this workspace to finish linking its output tree ({})",
+                path.display()
+            );
+        },
+    )
+}
+
+fn lock_publication_file(
+    path: &Path,
+    waiting: &mut dyn FnMut(&Path),
+) -> Result<PublicationLock, String> {
+    let start = std::time::Instant::now();
+    let mut noted = false;
+    loop {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| io("cannot create", parent, &error))?;
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|error| io("cannot open", path, &error))?;
+        loop {
+            match fs2::FileExt::try_lock_exclusive(&file) {
+                Ok(()) => break,
+                Err(error)
+                    if error.kind() == ErrorKind::WouldBlock
+                        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {}
+                Err(error) => return Err(io("cannot lock", path, &error)),
+            }
+            if !noted && start.elapsed() >= LOCK_NOTE_AFTER {
+                waiting(path);
+                noted = true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // The file locked is still the one at its path (a state directory
+        // removed meanwhile: lock the new file).
+        let current = fs::metadata(path).ok();
+        let held = file.metadata().ok();
+        if let (Some(current), Some(held)) = (current, held)
+            && current.dev() == held.dev()
+            && current.ino() == held.ino()
+        {
+            return Ok(PublicationLock { file });
+        }
+    }
+}
+
+/// [`publish`] of `wanted` (exec path, published source) pairs.
+fn publish_wanted(cache: &Path, wanted: &[(PathBuf, PathBuf)]) -> Published {
+    let start = SystemTime::now();
+    let root = execution_root(cache);
+    let mut tree = Tree {
+        root: root.clone(),
+        verified: HashSet::new(),
+        published: Published::default(),
+    };
     let record_path = record_path(&root);
     let mut changed = false;
     // Every directory that holds a wanted entry, with its ancestors below
     // the root, and the stamps they show now.
     let mut directories: BTreeSet<&Path> = BTreeSet::new();
-    for (exec, _) in &wanted {
+    for (exec, _) in wanted {
         for ancestor in exec.ancestors().skip(1) {
             if ancestor.as_os_str().is_empty() || !directories.insert(ancestor) {
                 break;

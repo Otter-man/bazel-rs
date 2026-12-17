@@ -1,6 +1,9 @@
 # Runfiles in one shared output tree (B101) — design
 
-Status: **design only, not implemented** (branch `b101-design`). Bug row:
+Status: **phase 1 implemented** (manifests, `run`, the publication lock;
+branch `b101-phase1`, §6); phase 1b (runfiles trees in X) and later
+phases are design only. Reviewed by the oracle 2026-12-17 (approve with
+changes: trees split off phase 1, §6). Bug row:
 docs/OSS_CORPUS.md B101. Background: docs/RUNFILES_TREES.md ("Native layout
 and caching", "Test runfiles (B15)"), docs/INFO.md ("The output tree"),
 docs/WORKTREES.md, docs/CACHE_GC.md, docs/HARDLINK_STAGING.md,
@@ -145,6 +148,8 @@ root) already behave.
 ## 5. Options
 
 ### (a) X is the runfiles root (recommended)
+
+(Phase 1 implements its manifests, `run` and lock; its trees are phase 1b.)
 
 Runfiles manifests, runfiles tree links and `run` name generated files at
 `X/<exec path>` — exactly genuine's `<OB>/execroot/_main/<exec path>` with
@@ -300,64 +305,65 @@ ask for it.
 ## 6. Recommendation and work plan
 
 **(a)**, with the publication lock, in phases; each phase is one branch with
-its genuine-captured fixture and the default suite.
+its genuine-captured fixture and the default suite. The oracle review
+(2026-12-17: approve with changes) split the trees off phase 1: phase 1
+changes the manifests, `run` and the lock; the trees follow in phase 1b.
 
-**Phase 1 — B101** (the fix):
+**Phase 1 — B101: manifests, `run`, the publication lock** (implemented on
+branch `b101-phase1`, see "Phase 1 as implemented" below):
 
-1. `run_transform` (crate::action): for `RunfilesManifest` and
-   `RunfilesTree`, a generated input's target is `X.join(destination)`
-   (X = crate::output_tree::execution_root(cache): the workspace's, or the
-   explicit `--output_base`'s); sources, external files, unresolved links
-   and empty files unchanged. The tree no longer links the executable sibling.
-2. Keys (`frame_runfiles_entries` and the tree arm of the key): new tags;
-   frame X, then per entry path, destination and kind; source and external
-   origins as today (workspace and store paths); no producer paths; no
-   sibling. Debug assertion: a runfiles transform's key never reads an
-   input's content.
-3. `run` (main.rs, crate::engine `RunRunfiles`): executable, cwd and
-   `BUILD_EXECROOT` in X; the same for `--run_under=//label`; a failed X
-   publication fails the `run`. Check `bind_runfiles_names`
-   (docs/REPOSITORY_SIBLING_NAMES.md) still sees the tree (through X's
-   link). `run` of a test keeps its own execution root.
-4. The publication lock: `<state>/execroot.lock`; `output_tree::publish`
-   takes it exclusive; `run` keeps it from its publication until exec
-   (O_CLOEXEC); a waiting command prints a note after 1 s. `clean` takes it
-   too (it already holds the output base lock exclusive).
-5. Verify (and test) that X is published after a reported action failure
-   and under `--keep_going` for the succeeded results.
-6. Docs: RUNFILES_TREES.md ("Native layout and caching", the `run` bullets,
-   the B15 note on `bazel run` and rules_js links), INFO.md (X is also the
-   runfiles root), WORKTREES.md (manifests and trees are per worktree),
-   CACHE_GC.md (soundness 2, "Running programs"), OSS_CORPUS.md B101.
-7. Tests:
-   * a genuine 9.3.1 capture `tests/fixtures/runfiles_shared_tree/`
-     (capture.py + receipt) of the repro reduced to offline custom rules: a
-     symlink-output executable (sh_binary's shape), a generated executable,
-     a `declare_directory` and a generated file as data, a built
-     non-runfile, a bash manifest-lookup launcher, a runfiles.bash-style
-     `RUNFILES_MANIFEST_FILE` choice; recorded per case `$0`, BASH_SOURCE,
-     `readlink -f`, cwd, `BUILD_EXECROOT`, sibling reads, manifest bytes, tree
-     listing; normalized `<OB>/execroot/_main` and X to `<EXECROOT>`;
-     `tests/runfiles_shared_tree.rs` replays it **exactly** (`run`,
-     `bazel-bin`, manifest lookup; tests unchanged);
-   * one workspace, two commands: a `run` whose program reads a sibling
-     while another command publishes a different version of it (a test hook
-     pausing between publication and exec) — the run sees its own version;
-   * two worktrees sharing a cache, different contents at one exec path:
-     each `run` sees its own; trees are per worktree, actions shared;
-   * a content-only change of a data dependency: the tree and manifest are
-     hits (no rebuild), `run` sees the new content;
-   * `clean`, then `run`: republished; GC of the producer entries between two
-     runs: hardlinked files survive, symlinked ones are republished;
-   * updated normalizers of existing runfiles tests (`<OUT>` from X).
-8. Corpus: `normalize_manifest` compares targets with each tool's execution
-   root and workspace replaced (external targets normalized away) — an exact
-   check where today there is none.
-9. ~/code canary (subset per tree, as usual): the gazelle job's
-   `typedoc_copy` via multirun reads `docs-out` (revert ~/code's workaround
-   only in a private copy); a rules_js `bazel run`; warm no-op and one
-   incremental build timed against 0.5.20, with the count of rebuilt
-   runfiles trees (`BAZEL_RS_DUMP_ACTIONS`) and the cache's inode growth.
+1. `runfiles_target(dest)` (crate::action) = `X.join(dest)` for an origin
+   below `<C>/actions/`, else the origin (sources, repository files,
+   unresolved links keep theirs). Used by the manifest arm of
+   `run_transform` and by the manifest key under a new tag
+   (`runfiles-manifest-x1`), which frames these targets instead of the
+   producers' entries: a manifest changes only with its mapping. A failed
+   producer under `--keep_going` (B50) is already named at its X path by the
+   scheduler: the same rule. The key frames X, which holds the state
+   directory, so a manifest can never name another workspace's tree;
+   manifests are per worktree (accepted).
+2. `run`: executable, runfiles directory and `BUILD_EXECROOT` in X — also
+   for a target without runfiles (today: the entry, and the cache as
+   `BUILD_EXECROOT`) and for a `--run_under=//label` runner. When X does not
+   serve the executable — its entry fell back to a symlink (`EXDEV`: an
+   `--output_base` on another file system; `EMLINK`) or is missing — `run`
+   starts the tree entry's executable sibling as before (else
+   `/proc/self/exe` would land in an entry with no `.runfiles` beside it).
+3. The publication lock `<state>/execroot.lock`: taken by
+   `output_tree::publish`; `run` takes it again right before it execs, links
+   its own outputs again (O(changed): normally nothing) and keeps it until
+   the exec closes it (`O_CLOEXEC`), so the hold covers neither the
+   snapshot save nor the build event upload, the digest memo save or the
+   collector's bookkeeping (measured below); `run` of a test takes none
+   (its own execution root); `link_directory` (test logs mid-graph) takes
+   none; `clean` needs none (it holds the output base lock exclusively). A
+   note after 1 s of waiting.
+4. **Runfiles trees unchanged** (blocking in the review): their links,
+   keys and executable sibling stay as today, and the tree's `MANIFEST`
+   still links the manifest's *entry* — tree cache-hit checks follow
+   `MANIFEST` (and a failed check removes the entry in place), and an
+   action that takes `files_to_run.runfiles_manifest` as an input stages the
+   entry, never X.
+5. The snapshot codec is unchanged (`Transform::RunfilesTree`'s
+   `executable` stays).
+6. Audit: no action may read manifest *targets* during the build (they are
+   X paths, published after the graph). Every action that takes a runfiles
+   manifest as an input is found and reported (see below).
+7. Tests: a genuine 9.3.1 capture (the repro reduced to offline custom
+   rules: manifest bytes for source, generated and tree-artifact entries
+   byte-identical modulo the output base; `run`'s `$0` and
+   `BUILD_EXECROOT`; a multirun-like direct manifest lookup; `readlink -f`
+   of a generated tool); a publication between `run`'s publication and its
+   exec; two worktrees sharing a cache (each manifest names its own X);
+   `clean` then `run`; the `EXDEV` fallback (unit test). Corpus normalizer
+   (`scripts/oss_corpus.py`). Measurements: no-op build and `run` before and
+   after, manifests re-executed once after the upgrade.
+
+**Phase 1b — trees in X** (later, separately): tree links to X paths, keys
+without producer paths, no executable sibling — with the tree's `MANIFEST`
+link, its cache-hit checks and the snapshot codec handled explicitly.
+Before it, `realpath` of a runfile reached through the tree still leaves X
+(the repro's `multi` case and node's realpath resolution under `run`).
 
 **Phase 2** — symlink outputs in X with genuine's link texts (a source
 target's workspace path, a generated target's X path, B15's rule for tests),

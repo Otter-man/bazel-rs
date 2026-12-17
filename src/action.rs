@@ -2357,6 +2357,32 @@ fn owned_by(root: Option<&Path>, path: &Path) -> bool {
     })
 }
 
+/// The target a runfiles manifest names for one of its inputs (B101,
+/// docs/RUNFILES_SHARED_TREE.md): a published output (below
+/// `<root>/actions/`) at its exec path in the workspace's output tree X
+/// (`<state>/execroot/_main`, crate::output_tree::execution_root), where the
+/// request links it before the command ends or `run` execs — Bazel's
+/// manifest names `<output_base>/execroot/_main/<exec path>`, so a program
+/// that resolved a runfile through the manifest finds the other outputs
+/// beside it. Anything else keeps its origin: a source file, a repository
+/// file, and a failed producer's output under `--keep_going`, which the
+/// scheduler already names at its X path (B50). The key frames this target,
+/// so a manifest names its own workspace's X (manifests are per worktree).
+fn runfiles_target(root: Option<&Path>, destination: &Path, origin: &Path) -> PathBuf {
+    match root {
+        Some(root) if in_actions(root, origin) && destination.starts_with("bazel-out") => {
+            debug_assert!(
+                origin.ends_with(destination),
+                "runfiles input '{}' is published at '{}'",
+                destination.display(),
+                origin.display()
+            );
+            crate::output_tree::execution_root(root).join(destination)
+        }
+        _ => origin.to_path_buf(),
+    }
+}
+
 /// Whether `path` is `<root>/actions` or below it (`Path::starts_with`).
 fn in_actions(root: &Path, path: &Path) -> bool {
     let (root_bytes, bytes) = (root.as_os_str().as_bytes(), path.as_os_str().as_bytes());
@@ -4564,6 +4590,30 @@ fn frame_runfiles_entries(
     }
 }
 
+/// The manifest's lines as [`runfiles_target`] writes them: a published
+/// output's X path (which holds the workspace's state directory, so each
+/// worktree has its own manifest), any other input's origin. Not the
+/// producer's entry: a changed generated input changes no line.
+fn frame_manifest_entries(
+    hash: &mut Sha256,
+    entries: &RunfilesEntries,
+    origins: &BTreeMap<PathBuf, PathBuf>,
+    root: Option<&Path>,
+) {
+    frame_count(hash, entries.len());
+    for (path, destination) in entries.iter() {
+        frame(hash, path.as_bytes());
+        match destination {
+            Some(destination) => {
+                frame(hash, b"link");
+                let target = runfiles_target(root, destination, &origins[destination.as_path()]);
+                frame(hash, target.as_os_str().as_bytes());
+            }
+            None => frame(hash, b"empty"),
+        }
+    }
+}
+
 fn frame_input(hash: &mut Sha256, input: &Input) {
     frame(hash, &input.digest.hex_bytes());
     frame(hash, &input.executable.to_le_bytes());
@@ -4973,8 +5023,10 @@ fn prepare_inner(
             frame(&mut hash, &[u8::from(*volatile)]);
         }
         (None, _, Some(Transform::RunfilesManifest { entries })) => {
-            frame(&mut hash, b"runfiles-manifest");
-            frame_runfiles_entries(&mut hash, entries, &origins);
+            // `-x1`: targets in the output tree X (B101); the former tag
+            // framed the producers' entries.
+            frame(&mut hash, b"runfiles-manifest-x1");
+            frame_manifest_entries(&mut hash, entries, &origins, root);
         }
         (
             None,
@@ -7854,21 +7906,23 @@ fn run_transform(
             for (path, destination) in sorted {
                 let target = match destination {
                     // An unresolved symlink's line names its link text
-                    // (SourceManifestAction.writeFile :301-312).
+                    // (SourceManifestAction.writeFile :301-312); a
+                    // published output its path in the output tree X
+                    // (runfiles_target, B101).
                     Some(destination) => Some(match inputs.get(destination.as_path()) {
-                        Some(Staged::Symlink(link)) => link.as_path(),
-                        _ => origin(destination)?,
-                    })
-                    .map(|target| {
-                        target.to_str().ok_or_else(|| {
-                            format!(
-                                "runfiles target '{}' is not valid UTF-8",
-                                destination.display()
-                            )
-                        })
-                    })
-                    .transpose()?,
+                        Some(Staged::Symlink(link)) => link.clone(),
+                        _ => runfiles_target(Some(store.1), destination, origin(destination)?),
+                    }),
                     None => None,
+                };
+                let target = match (&target, destination) {
+                    (Some(target), Some(destination)) => Some(target.to_str().ok_or_else(|| {
+                        format!(
+                            "runfiles target '{}' is not valid UTF-8",
+                            destination.display()
+                        )
+                    })?),
+                    _ => None,
                 };
                 crate::runfiles::manifest_line(path, target, &mut text);
             }
