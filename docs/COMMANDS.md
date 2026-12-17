@@ -370,7 +370,9 @@ Like Bazel 9.3 (util/ExitCode.java through the failures' FailureDetail
 metadata; crate::exit_code; genuine matrix tests/fixtures/exit_codes): 0
 success (also `build` without targets), 1 a build, analysis or loading
 failure, 2 a command-line error (an unrecognized option, a value that does
-not parse, an rc file, import or `--config` error, a Starlark flag error, a
+not parse, an unknown or malformed startup option — the client's BAD_ARGV,
+on the command line as in an rc file —, an rc file, import or `--config`
+error, a Starlark flag error, a
 `run` with no, several or a non-executable target, an unknown command, a
 query syntax error), 3 failed tests, 4 no test targets, 7 a query evaluation
 error, 8 interrupted (SIGINT ends the command at once with 8, also under the

@@ -791,8 +791,7 @@ fn the_option_parses_like_genuine() {
         let output = command.seeded_archives().output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         let genuine = case["exit_code"].as_i64().unwrap() as i32;
-        let expected = if name == "startup_value" { 1 } else { genuine };
-        assert_eq!(output.status.code(), Some(expected), "{name}: {stderr}");
+        assert_eq!(output.status.code(), Some(genuine), "{name}: {stderr}");
         for line in case["lines"].as_array().unwrap() {
             let wanted = message(line.as_str().unwrap());
             assert!(

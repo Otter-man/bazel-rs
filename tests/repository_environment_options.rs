@@ -47,7 +47,10 @@ fn override_forms_never_echo_values() {
                 .explicit_modules()
                 .output()
                 .unwrap();
-            assert_eq!(output.status.code(), Some(1), "{command:?} {form:?}");
+            // Without a command the option is an unknown startup option:
+            // the client's BAD_ARGV, exit 2.
+            let code = if command.is_empty() { 2 } else { 1 };
+            assert_eq!(output.status.code(), Some(code), "{command:?} {form:?}");
             assert!(output.stdout.is_empty());
             let stderr = String::from_utf8(output.stderr).unwrap();
             assert!(!stderr.contains(SECRET), "{stderr}");

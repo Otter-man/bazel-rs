@@ -285,12 +285,14 @@ fn no_native_placeholder_or_silently_ignored_disabled_set_flag() {
         [b"no shim".to_vec()]
     );
     let flag = Workspace::new("", "filegroup(name='check')\n");
-    rejected(
+    // The client's BAD_ARGV: exit 2.
+    rejected_with(
         &flag.run(&[
             "--incompatible_disable_starlark_set=true",
             "query",
             ":check",
         ]),
+        2,
         "Unknown startup option: '--incompatible_disable_starlark_set=true'.",
     );
     flag.untouched();

@@ -1363,11 +1363,11 @@ fn explicit_experimental_flag_is_unsupported_not_reference_allowlist_enforcement
         "--experimental_rule_extension_api=false",
     ] {
         // Before the command, a command option is an unknown startup option
-        // (OptionProcessor::SplitCommandLine, option_processor.cc:138-147).
-        rejected(
-            &ws.run(&[flag, "query", ":check"]),
-            "Unknown startup option",
-        );
+        // (OptionProcessor::SplitCommandLine, option_processor.cc:138-147):
+        // the client's BAD_ARGV, exit 2.
+        let output = ws.run(&[flag, "query", ":check"]);
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        assert!(stderr(&output).contains("Unknown startup option"));
         ws.untouched();
     }
     // The genuine default (`true`) is the unflagged behaviour
