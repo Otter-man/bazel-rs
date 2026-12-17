@@ -167,9 +167,23 @@ impl KeyIndex {
     }
 }
 
+/// Which tracker a [`TapeReplay`]'s id caches hold ids of: every tracker
+/// value gets its own (a default one, a fork), and one whose tables may
+/// change otherwise (compacted, indexed) gets another.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TrackerInstance(u64);
+
+impl Default for TrackerInstance {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
 /// What one analysis records (see the module docs).
 #[derive(Default)]
 pub(super) struct Tracker {
+    instance: TrackerInstance,
     keys: Vec<KeyIdentity>,
     /// The id of each key (by its hash: the identities are kept once, in
     /// `keys`).
@@ -248,6 +262,7 @@ impl Tracker {
     pub(super) fn compact(&mut self) {
         self.edge_set = FxHashSet::default();
         self.compacted = true;
+        self.instance = TrackerInstance::default();
     }
 
     /// Whether nothing was recorded (a frozen walk's fork carries an empty
@@ -266,6 +281,7 @@ impl Tracker {
     pub(super) fn fork(&self) -> Self {
         debug_assert!(self.deferred.is_none());
         Self {
+            instance: TrackerInstance::default(),
             keys: self.keys.clone(),
             key_ids: self.key_ids.clone(),
             frames: self.frames.clone(),
@@ -440,8 +456,14 @@ impl Tracker {
 
     /// [`Self::reach`] of a borrowed identity.
     fn reach_ref(&mut self, identity: &KeyIdentity) -> u32 {
-        let package = || identity.0.package_id();
         let id = self.key_ref(identity);
+        self.reach_id(identity, id);
+        id
+    }
+
+    /// [`Self::reach_ref`] of `identity`, whose id is `id`.
+    fn reach_id(&mut self, identity: &KeyIdentity, id: u32) {
+        let package = || identity.0.package_id();
         let inner = self.frames.last().copied();
         if let Some((parent, depth)) = inner
             && depth == shared_depth()
@@ -466,11 +488,15 @@ impl Tracker {
             let why = format!("{} reached outside every target", self.keys[id as usize].0);
             self.make_global(package, || why);
         }
-        id
     }
 
     fn access(&mut self, label: &Label) {
         let id = self.package_of(&label.repository, &label.package);
+        self.access_in(label, id);
+    }
+
+    /// [`Self::access`] of `label` in its package's id `id`.
+    fn access_in(&mut self, label: &Label, id: u32) {
         let inner = self.frames.last().copied();
         if SUITE_DEPTH.with(Cell::get) > 0 {
             self.suite_packages.insert(id);
@@ -538,9 +564,18 @@ pub(super) struct TapeReplay {
     /// context, installed around each op: the evaluation's thread-local
     /// scopes are the live ones).
     scopes: Vec<&'static str>,
+    /// The context of `scopes` ([`Self::context`]).
+    context: ScopeContext,
     roots: usize,
     /// What the compact ops name ([`Self::compact`]).
     tables: TrackTables,
+    /// The tracker whose ids `key_ids` and `label_packages` hold.
+    ids_of: Option<TrackerInstance>,
+    /// The tracker's id of each interned key (`u32::MAX`: not looked up).
+    key_ids: Vec<u32>,
+    /// The tracker's id of each interned label's package (`u32::MAX`: not
+    /// looked up).
+    label_packages: Vec<u32>,
 }
 
 /// A tape op as the tracker replays it ([`TapeReplay::compact`]): its
@@ -659,8 +694,12 @@ impl TapeReplay {
             plan_len: plan_len as u32,
             entered: Vec::new(),
             scopes: Vec::new(),
+            context: Self::context_of(&[]),
             roots: 0,
             tables: TrackTables::default(),
+            ids_of: None,
+            key_ids: Vec::new(),
+            label_packages: Vec::new(),
         }
     }
 
@@ -688,28 +727,64 @@ impl TapeReplay {
         self.plan_len += count as u32;
     }
 
-    /// The scope context the tape is in.
-    fn context(&self) -> ScopeContext {
-        let shared: Vec<&'static str> = self
-            .scopes
+    /// The scope context of the tape's `scopes`.
+    fn context_of(scopes: &[&'static str]) -> ScopeContext {
+        let mut shared = scopes
             .iter()
             .copied()
-            .filter(|name| *name != PATTERN_SCOPE && *name != SUITE_SCOPE)
-            .collect();
+            .filter(|name| *name != PATTERN_SCOPE && *name != SUITE_SCOPE);
         ScopeContext {
-            shared_depth: shared.len() as u32,
-            shared_name: shared.first().copied().unwrap_or(""),
-            pattern_depth: self
-                .scopes
+            shared_name: shared.next().unwrap_or(""),
+            shared_depth: scopes
                 .iter()
-                .filter(|name| **name == PATTERN_SCOPE)
+                .filter(|name| **name != PATTERN_SCOPE && **name != SUITE_SCOPE)
                 .count() as u32,
-            suite_depth: self
-                .scopes
-                .iter()
-                .filter(|name| **name == SUITE_SCOPE)
-                .count() as u32,
+            pattern_depth: scopes.iter().filter(|name| **name == PATTERN_SCOPE).count() as u32,
+            suite_depth: scopes.iter().filter(|name| **name == SUITE_SCOPE).count() as u32,
         }
+    }
+
+    /// The ids of `tracker` from now on in `key_ids` and `label_packages`.
+    fn ids_for(&mut self, tracker: &Tracker) {
+        if self.ids_of != Some(tracker.instance) {
+            self.ids_of = Some(tracker.instance);
+            self.key_ids.clear();
+            self.label_packages.clear();
+        }
+    }
+
+    /// The tracker's id of interned key `key` ([`Tracker::key_ref`]).
+    fn key_id(&mut self, tracker: &mut Tracker, key: u32) -> u32 {
+        let slot = key as usize;
+        if let Some(&id) = self.key_ids.get(slot)
+            && id != u32::MAX
+        {
+            return id;
+        }
+        let id = tracker.key_ref(&self.tables.keys[slot]);
+        if self.key_ids.len() <= slot {
+            self.key_ids.resize(slot + 1, u32::MAX);
+        }
+        self.key_ids[slot] = id;
+        id
+    }
+
+    /// The tracker's id of interned label `label`'s package
+    /// ([`Tracker::package_of`]).
+    fn label_package(&mut self, tracker: &mut Tracker, label: u32) -> u32 {
+        let slot = label as usize;
+        if let Some(&id) = self.label_packages.get(slot)
+            && id != u32::MAX
+        {
+            return id;
+        }
+        let name = &self.tables.labels[slot];
+        let id = tracker.package_of(&name.repository, &name.package);
+        if self.label_packages.len() <= slot {
+            self.label_packages.resize(slot + 1, u32::MAX);
+        }
+        self.label_packages[slot] = id;
+        id
     }
 
     /// The tracker's part of a tape op (`None`: the tracker ignores it);
@@ -807,11 +882,18 @@ impl TapeReplay {
     /// records it.
     pub(super) fn replay(&mut self, tracker: &mut Tracker, op: TrackOp) {
         match op {
-            TrackOp::ScopeEnter(name) => self.scopes.push(self.tables.scopes[name as usize]),
+            TrackOp::ScopeEnter(name) => {
+                self.scopes.push(self.tables.scopes[name as usize]);
+                self.context = Self::context_of(&self.scopes);
+            }
             TrackOp::ScopeExit => {
                 self.scopes.pop();
+                self.context = Self::context_of(&self.scopes);
             }
-            op => self.context().enter(|| self.replay_in_context(tracker, op)),
+            op => {
+                self.ids_for(tracker);
+                self.context.enter(|| self.replay_in_context(tracker, op));
+            }
         }
     }
 
@@ -845,7 +927,8 @@ impl TapeReplay {
             }
             TrackOp::Reach { key, enter } => {
                 let depth = tracker.frames.len();
-                let id = tracker.reach_ref(&self.tables.keys[key as usize]);
+                let id = self.key_id(tracker, key);
+                tracker.reach_id(&self.tables.keys[key as usize], id);
                 if enter {
                     tracker.frames.push((id, shared_depth()));
                     tracker
@@ -870,7 +953,10 @@ impl TapeReplay {
                 }
                 self.plan_len += 1;
             }
-            TrackOp::Access(label) => tracker.access(&self.tables.labels[label as usize]),
+            TrackOp::Access(label) => {
+                let package = self.label_package(tracker, label);
+                tracker.access_in(&self.tables.labels[label as usize], package);
+            }
             // The commit's record (`track_package_printed`; its BUILD
             // prints are pass 2's to note).
             TrackOp::PkgCommit { package, printed } => {
@@ -880,7 +966,8 @@ impl TapeReplay {
                 record.pattern |= pattern();
             }
             TrackOp::Source(key) => {
-                tracker.reach(self.tables.keys[key as usize].clone());
+                let id = self.key_id(tracker, key);
+                tracker.reach_id(&self.tables.keys[key as usize], id);
             }
             TrackOp::Print => {
                 if let Some((frame, _)) = tracker.frames.last().copied() {
@@ -1364,6 +1451,8 @@ fn build_index(
     labels: &[Label],
     consume: bool,
 ) -> Index {
+    // (Its tables are taken or dropped below.)
+    tracker.instance = TrackerInstance::default();
     {
         // Every loaded package has a record (fingerprints of the main
         // repository's).
@@ -2170,5 +2259,82 @@ mod lookup_tests {
         assert_eq!(tracker.package_of("", "a"), a);
         assert_ne!(tracker.package_of("", "b"), a);
         assert_eq!(tracker.packages.len(), 2);
+    }
+
+    /// A tape's replay looks each interned key and label up once per
+    /// tracker: the ids it keeps are that tracker's (a key the tracker knew
+    /// before keeps its id), and a compacted or other tracker is looked up
+    /// again.
+    #[test]
+    fn replayed_ids_are_the_trackers() {
+        let label = |name: &str| Label::parse_canonical(&format!("//p{name}:{name}")).unwrap();
+        let identity = |name: &str| (label(name), None, true, None);
+        let mut replay = TapeReplay::new(0);
+        replay.tables.keys.extend([identity("a"), identity("b")]);
+        replay.tables.labels.extend([label("a"), label("b")]);
+        let mut tracker = Tracker::default();
+        let b = tracker.reach(identity("b"));
+        for _ in 0..2 {
+            for op in [
+                TrackOp::Source(0),
+                TrackOp::Source(1),
+                TrackOp::Access(1),
+                TrackOp::Access(0),
+            ] {
+                replay.replay(&mut tracker, op);
+            }
+        }
+        let a = tracker.key_ref(&identity("a"));
+        assert_eq!(
+            (tracker.keys.len(), replay.key_ids.as_slice()),
+            (2, &[a, b][..])
+        );
+        let (pb, pa) = (tracker.package_of("", "pb"), tracker.package_of("", "pa"));
+        assert_eq!(replay.label_packages, [pa, pb]);
+        assert_eq!(tracker.packages.len(), 2);
+        // Compacted: looked up again.
+        tracker.compact();
+        replay.replay(&mut tracker, TrackOp::Source(1));
+        assert_eq!(replay.key_ids, [u32::MAX, b]);
+        // Another tracker: its own ids.
+        let mut other = Tracker::default();
+        replay.replay(&mut other, TrackOp::Source(1));
+        replay.replay(&mut other, TrackOp::Access(0));
+        assert_eq!(other.keys, [identity("b")]);
+        assert_eq!(replay.key_ids, [u32::MAX, 0]);
+        assert_eq!(replay.label_packages, [other.package_of("", "pa")]);
+    }
+
+    /// The replay's scope context follows its scope stack as
+    /// [`ScopeContext`] reads it: the outermost shared scope's name, the
+    /// shared, pattern and suite depths.
+    #[test]
+    fn the_replays_scope_context_follows_its_scopes() {
+        let mut replay = TapeReplay::new(0);
+        replay
+            .tables
+            .scopes
+            .extend([PATTERN_SCOPE, "outer", SUITE_SCOPE, "inner"]);
+        let depths = |replay: &TapeReplay| {
+            let context = replay.context;
+            (
+                context.shared_name,
+                context.shared_depth,
+                context.pattern_depth,
+                context.suite_depth,
+            )
+        };
+        let mut tracker = Tracker::default();
+        assert_eq!(depths(&replay), ("", 0, 0, 0));
+        for scope in 0..4 {
+            replay.replay(&mut tracker, TrackOp::ScopeEnter(scope));
+        }
+        assert_eq!(depths(&replay), ("outer", 2, 1, 1));
+        replay.replay(&mut tracker, TrackOp::ScopeExit);
+        replay.replay(&mut tracker, TrackOp::ScopeExit);
+        assert_eq!(depths(&replay), ("outer", 1, 1, 0));
+        replay.replay(&mut tracker, TrackOp::ScopeExit);
+        replay.replay(&mut tracker, TrackOp::ScopeExit);
+        assert_eq!(depths(&replay), ("", 0, 0, 0));
     }
 }

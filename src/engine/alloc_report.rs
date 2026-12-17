@@ -431,7 +431,7 @@ fn groups<'a>(
         ("plan", plan),
         ("configured_rules", &engine.configured_rules),
         ("configured_nodes", configured),
-        ("action_planning.dry", &state.dry),
+        ("action_planning.dry", &*state.dry),
         ("action_planning.custom_providers", &state.custom_providers),
         ("action_planning.provider_keys", &state.provider_keys),
         ("action_planning.runfiles_info", &state.runfiles_info),

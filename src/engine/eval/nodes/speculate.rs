@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use crate::fast_hash::FxHashSet;
 
-use super::super::super::{ConfiguredNodes, ConfiguredTargetKey, Engine, Plan};
+use super::super::super::{Artifacts, ConfiguredNodes, ConfiguredTargetKey, DryMap, Engine, Plan};
 use super::super::key::{CtKey, NodeKey};
 use super::super::linearize::driver::{publish_ct1, publish_memo};
 use super::super::shared::EvalShared;
@@ -518,6 +518,15 @@ fn import(
 trait MapLike<V> {
     fn get_value(&self, key: &ConfiguredTargetKey) -> Option<&V>;
     fn put(&mut self, key: ConfiguredTargetKey, value: V);
+}
+
+impl MapLike<Artifacts> for DryMap {
+    fn get_value(&self, key: &ConfiguredTargetKey) -> Option<&Artifacts> {
+        self.get(key)
+    }
+    fn put(&mut self, key: ConfiguredTargetKey, value: Artifacts) {
+        self.insert(key, value);
+    }
 }
 
 impl<V> MapLike<V> for crate::fast_hash::FxHashMap<ConfiguredTargetKey, V> {

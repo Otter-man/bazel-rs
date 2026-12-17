@@ -417,6 +417,51 @@ impl Declared {
 type KeyMap<V> = crate::fast_hash::FxHashMap<ConfiguredTargetKey, V>;
 type ResolvedInputs = Vec<Artifact>;
 
+/// [`ActionPlanning::dry`]: the planned keys' files. It notes whether a
+/// key it watches was inserted: [`Engine::flush_delegations`] watches the
+/// owners of the pending delegations and passes over them again only when
+/// one arrived (a pass otherwise flushes nothing). Reads go through
+/// `Deref`; every write is an insert here (no `DerefMut`).
+#[derive(Default)]
+struct DryMap {
+    map: KeyMap<Artifacts>,
+    /// The keys whose insert sets `arrived`.
+    watched: crate::fast_hash::FxHashSet<ConfiguredTargetKey>,
+    /// A watched key was inserted since [`Self::take_arrived`].
+    arrived: bool,
+}
+
+impl std::ops::Deref for DryMap {
+    type Target = KeyMap<Artifacts>;
+    fn deref(&self) -> &KeyMap<Artifacts> {
+        &self.map
+    }
+}
+
+impl DryMap {
+    fn insert(&mut self, key: ConfiguredTargetKey, artifacts: Artifacts) -> Option<Artifacts> {
+        if !self.arrived && !self.watched.is_empty() && self.watched.contains(&key) {
+            self.arrived = true;
+        }
+        self.map.insert(key, artifacts)
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        self.map.reserve(additional);
+    }
+
+    /// Watch exactly `keys` from now on.
+    fn watch_only<'k>(&mut self, keys: impl IntoIterator<Item = &'k ConfiguredTargetKey>) {
+        self.watched.clear();
+        self.watched.extend(keys.into_iter().cloned());
+    }
+
+    /// Whether a watched key was inserted since the last call.
+    fn take_arrived(&mut self) -> bool {
+        std::mem::take(&mut self.arrived)
+    }
+}
+
 /// One shared copy of each distinct transitive repository closure
 /// (`PreparedTarget::transitive`, `ActionPlanning::repositories`): most
 /// configured targets' closures are equal (~/code `aquery 'kind("cc_.*",
@@ -484,7 +529,7 @@ struct ActionPlanning {
     /// merge, by their artifact's identity (each kept: canonical entries
     /// never change, so they stay valid for every later reader).
     canonical_reads: sweep::CanonicalReads,
-    dry: KeyMap<Artifacts>,
+    dry: DryMap,
     custom_providers: KeyMap<BTreeMap<String, starlark::values::OwnedFrozenValue>>,
     /// Returned declared-provider names per analyzed rule (Target debugPrint).
     provider_keys: KeyMap<Vec<String>>,
@@ -1500,7 +1545,7 @@ impl KeyTable {
 /// aspect planner can recurse (an aspect application plans its own
 /// dependencies through the shared machinery).
 struct PlanState<'a> {
-    pub dry: &'a mut KeyMap<Artifacts>,
+    pub dry: &'a mut DryMap,
     pub custom_providers: &'a mut KeyMap<BTreeMap<String, starlark::values::OwnedFrozenValue>>,
     pub provider_keys: &'a mut KeyMap<Vec<String>>,
     pub runfiles_info: &'a mut KeyMap<Arc<crate::runfiles::TargetRunfiles>>,
@@ -8712,7 +8757,7 @@ impl Engine {
     fn plan_dependency_view(
         &mut self,
         configured: &mut ConfiguredNodes,
-        dry: &mut KeyMap<Artifacts>,
+        dry: &mut DryMap,
         custom_providers: &mut KeyMap<BTreeMap<String, starlark::values::OwnedFrozenValue>>,
         provider_keys: &mut KeyMap<Vec<String>>,
         runfiles_info: &mut KeyMap<Arc<crate::runfiles::TargetRunfiles>>,
@@ -8838,7 +8883,7 @@ impl Engine {
     fn dependency_view(
         &mut self,
         configured: &mut ConfiguredNodes,
-        dry: &mut KeyMap<Artifacts>,
+        dry: &mut DryMap,
         custom_providers: &mut KeyMap<BTreeMap<String, starlark::values::OwnedFrozenValue>>,
         provider_keys: &mut KeyMap<Vec<String>>,
         runfiles_info: &mut KeyMap<Arc<crate::runfiles::TargetRunfiles>>,
@@ -11371,28 +11416,7 @@ impl Engine {
     /// since the last call (also between early flushes, Self::plan_pending)
     /// join the pending ones first.
     fn flush_delegations(&self, state: &mut ActionPlanning) {
-        // After a scan every delegation is planned (in `dry`) or pending,
-        // and stays so (`dry` only grows; a pending one moves to it): only
-        // a new delegation (the map grew) needs another scan. A delegation
-        // re-recorded for a requested key is skipped by the scan either way.
-        if state.delegations_scanned != self.rule_delegations.len() {
-            for (requested, owner) in self.rule_delegations.iter() {
-                if !state.dry.contains_key(requested)
-                    && !state.delegations.iter().any(|(seen, _)| seen == requested)
-                {
-                    state.delegations.push((requested.clone(), owner.clone()));
-                }
-            }
-            state.delegations_scanned = self.rule_delegations.len();
-        }
-        flush_delegations(
-            &mut state.delegations,
-            &mut state.delegated_keys,
-            &mut state.dry,
-            &mut state.custom_providers,
-            &mut state.provider_keys,
-            &mut state.runfiles_info,
-        );
+        flush_recorded_delegations(&self.rule_delegations, state);
     }
 
     /// Phase 2 of every planned target not planned yet, in plan order.
@@ -14048,12 +14072,70 @@ fn dependency_runfiles(
     }
 }
 
+/// [`Engine::flush_delegations`] of the delegations `recorded` so far
+/// (Engine::rule_delegations).
+fn flush_recorded_delegations(
+    recorded: &BTreeMap<ConfiguredTargetKey, ConfiguredTargetKey>,
+    state: &mut ActionPlanning,
+) {
+    // After a scan every delegation is planned (in `dry`) or pending,
+    // and stays so (`dry` only grows; a pending one moves to it): only
+    // a new delegation (the map grew) needs another scan. A delegation
+    // re-recorded for a requested key is skipped by the scan either way.
+    let pending = state.delegations.len();
+    if state.delegations_scanned != recorded.len() {
+        for (requested, owner) in recorded.iter() {
+            if !state.dry.contains_key(requested)
+                && !state.delegations.iter().any(|(seen, _)| seen == requested)
+            {
+                state.delegations.push((requested.clone(), owner.clone()));
+            }
+        }
+        state.delegations_scanned = recorded.len();
+    }
+    // A pass flushes the delegations whose owner is in `dry` when it
+    // visits them. After one, each pending owner was absent and is
+    // watched; `dry` only grows, by inserts (the pass's own count): until
+    // a watched owner is inserted or a delegation is added, another pass
+    // would flush nothing (the walk's cursor flushes at every entry).
+    let added = state.delegations.len() != pending;
+    let arrived = state.dry.take_arrived();
+    if !added && !arrived {
+        debug_assert!(
+            state
+                .delegations
+                .iter()
+                .all(|(_, owner)| !state.dry.contains_key(owner)),
+            "a pending delegation's owner arrived unwatched"
+        );
+        return;
+    }
+    state
+        .dry
+        .watch_only(state.delegations.iter().map(|(_, owner)| owner));
+    let before = state.delegations.len();
+    flush_delegations(
+        &mut state.delegations,
+        &mut state.delegated_keys,
+        &mut state.dry,
+        &mut state.custom_providers,
+        &mut state.provider_keys,
+        &mut state.runfiles_info,
+    );
+    if state.delegations.len() != before {
+        // (What the pass inserted for a remaining owner stays noted.)
+        state
+            .dry
+            .watch_only(state.delegations.iter().map(|(_, owner)| owner));
+    }
+}
+
 /// Copy the files and providers of each delegate key planned so far to the
 /// requested key that delegates to it (a rule transition's key).
 fn flush_delegations(
     delegations: &mut Vec<(ConfiguredTargetKey, ConfiguredTargetKey)>,
     delegated_keys: &mut Vec<ConfiguredTargetKey>,
-    dry: &mut KeyMap<Artifacts>,
+    dry: &mut DryMap,
     custom_providers: &mut KeyMap<BTreeMap<String, starlark::values::OwnedFrozenValue>>,
     provider_keys: &mut KeyMap<Vec<String>>,
     runfiles_info: &mut KeyMap<Arc<crate::runfiles::TargetRunfiles>>,
@@ -16712,6 +16794,48 @@ fn expand_genrule_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A delegation is flushed at the first flush after its owner's files
+    /// are planned, as a pass over every pending one at each flush would:
+    /// a flush with no owner inserted since the last pass skips the pass.
+    #[test]
+    fn delegations_are_flushed_once_their_owner_arrives() {
+        let key = |name: &str| {
+            ConfiguredTargetKey::new(
+                Label::parse_canonical(&format!("//pkg:{name}")).unwrap(),
+                crate::config_registry::no_config().id,
+            )
+        };
+        let files = || Arc::new(vec![generated_out_txt()]);
+        // `a` delegates to `b`, which delegates to `c`: `a` is pending
+        // ahead of its owner's own delegation.
+        let recorded: BTreeMap<_, _> = [(key("a"), key("b")), (key("b"), key("c"))]
+            .into_iter()
+            .collect();
+        let mut state = ActionPlanning::default();
+        flush_recorded_delegations(&recorded, &mut state);
+        assert_eq!(state.delegations.len(), 2);
+        assert!(state.delegated_keys.is_empty());
+        // Neither an unrelated key nor nothing makes a pass.
+        state.dry.insert(key("x"), files());
+        assert!(!state.dry.arrived);
+        flush_recorded_delegations(&recorded, &mut state);
+        assert!(state.delegated_keys.is_empty());
+        // `c` arrives: the pass flushes `b` (after it visited `a`), whose
+        // insert is `a`'s owner arriving, flushed at the next flush.
+        state.dry.insert(key("c"), files());
+        flush_recorded_delegations(&recorded, &mut state);
+        assert_eq!(std::mem::take(&mut state.delegated_keys), [key("b")]);
+        assert!(state.dry.arrived);
+        flush_recorded_delegations(&recorded, &mut state);
+        assert_eq!(std::mem::take(&mut state.delegated_keys), [key("a")]);
+        assert!(state.delegations.is_empty() && state.dry.watched.is_empty());
+        assert!(state.dry.contains_key(&key("a")) && state.dry.contains_key(&key("b")));
+        // A delegation recorded once its owner is planned is flushed at once.
+        let recorded: BTreeMap<_, _> = recorded.into_iter().chain([(key("d"), key("x"))]).collect();
+        flush_recorded_delegations(&recorded, &mut state);
+        assert_eq!(std::mem::take(&mut state.delegated_keys), [key("d")]);
+    }
 
     /// The compute-boundary types are `Send` (review §1.7): P1 has no
     /// threads, but the snapshot must already admit P3's workers.

@@ -1976,7 +1976,7 @@ impl Engine {
         &mut self,
         frozen: &Frozen,
         configured: &mut ConfiguredNodes,
-        dry: &mut KeyMap<Artifacts>,
+        dry: &mut DryMap,
         custom_providers: &mut KeyMap<BTreeMap<String, starlark::values::OwnedFrozenValue>>,
         provider_keys: &mut KeyMap<Vec<String>>,
         runfiles_info: &mut KeyMap<Arc<crate::runfiles::TargetRunfiles>>,
