@@ -11622,6 +11622,31 @@ mod tests {
         }
     }
 
+    /// B101: a published output's manifest target is its exec path in the
+    /// workspace's output tree; a source, a repository file and a failed
+    /// producer's X path (B50) keep their origin; no cache root, no change.
+    #[test]
+    fn runfiles_targets_name_published_outputs_in_the_output_tree() {
+        let cache = Path::new("/c");
+        let exec = Path::new("bazel-out/k8-fastbuild/bin/pkg/data");
+        let x = crate::output_tree::execution_root(cache);
+        let entry = Path::new("/c/actions/k/outputs/bazel-out/k8-fastbuild/bin/pkg/data");
+        assert_eq!(runfiles_target(Some(cache), exec, entry), x.join(exec));
+        let source = Path::new("/ws/pkg/data.txt");
+        assert_eq!(
+            runfiles_target(Some(cache), Path::new("pkg/data.txt"), source),
+            source
+        );
+        let repository = Path::new("/c/repositories/trees/r/data");
+        assert_eq!(
+            runfiles_target(Some(cache), Path::new("external/r/data"), repository),
+            repository
+        );
+        let failed = x.join(exec);
+        assert_eq!(runfiles_target(Some(cache), exec, &failed), failed);
+        assert_eq!(runfiles_target(None, exec, entry), entry);
+    }
+
     #[test]
     fn runfiles_tree_publishes_links_and_validates_cached_entries() {
         let fixture = Fixture::new();

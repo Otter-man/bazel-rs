@@ -1282,6 +1282,127 @@ mod tests {
         assert_eq!((again.linked, again.unchanged), (0, 3));
     }
 
+    /// `run` starts the output tree's executable (B101) when that is the
+    /// published one — a hardlink of the regular file, or a symlink for a
+    /// symlink output — and the tree's directory is there; otherwise the
+    /// tree entry's sibling (a symlink fallback: `EXDEV`, `EMLINK`; a
+    /// missing entry), or the published executable without a tree. A
+    /// source file keeps its path.
+    #[test]
+    fn run_paths_prefer_the_output_tree_and_fall_back_to_the_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path();
+        let bin = "bazel-out/k8-fastbuild/bin";
+        let exec = PathBuf::from(format!("{bin}/pkg/tool"));
+        let file = cache.join("actions/a/outputs").join(&exec);
+        write(&file, "#!/bin/sh\n");
+        let tree_root = cache.join("actions/t/outputs");
+        let tree_directory = tree_root.join(format!("{bin}/pkg/tool.runfiles"));
+        let sibling = tree_root.join(&exec);
+        write(&tree_directory.join("MANIFEST"), "");
+        write(&sibling, "#!/bin/sh\n");
+        let tree = PublishedTree {
+            directory: &tree_directory,
+            executable: &sibling,
+            root: &tree_root,
+        };
+        let entry = RunPaths {
+            executable: sibling.clone(),
+            root: tree_root.clone(),
+            runfiles: Some(tree_directory.clone()),
+        };
+        // Nothing published yet: the entry.
+        assert_eq!(run_paths(cache, &file, &exec, Some(tree)), entry);
+        let mut results = BTreeMap::new();
+        results.insert("a".to_owned(), result(&[&file]));
+        results.insert("t".to_owned(), result(&[&tree_directory.join("MANIFEST")]));
+        let published = publish(cache, &results, &HashSet::from(["t".to_owned()]));
+        assert_eq!(published.error, None);
+        let x = execution_root(cache);
+        assert_eq!(
+            run_paths(cache, &file, &exec, Some(tree)),
+            RunPaths {
+                executable: x.join(&exec),
+                root: x.clone(),
+                runfiles: Some(x.join(format!("{bin}/pkg/tool.runfiles"))),
+            }
+        );
+        assert_eq!(
+            run_paths(cache, &file, &exec, None),
+            RunPaths {
+                executable: x.join(&exec),
+                root: x.clone(),
+                runfiles: None,
+            }
+        );
+        // The hardlink fell back to a symlink (another file system).
+        fs::remove_file(x.join(&exec)).unwrap();
+        std::os::unix::fs::symlink(&file, x.join(&exec)).unwrap();
+        assert_eq!(run_paths(cache, &file, &exec, Some(tree)), entry);
+        assert_eq!(
+            run_paths(cache, &file, &exec, None),
+            RunPaths {
+                executable: file.clone(),
+                root: x.clone(),
+                runfiles: None,
+            }
+        );
+        // A symlink output (sh_binary's executable) is a symlink in X too.
+        let link = cache.join("actions/s/outputs").join(&exec);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("/workspace/pkg/tool.sh", &link).unwrap();
+        fs::remove_file(x.join(&exec)).unwrap();
+        std::os::unix::fs::symlink(&link, x.join(&exec)).unwrap();
+        assert_eq!(
+            run_paths(cache, &link, &exec, Some(tree)).executable,
+            x.join(&exec)
+        );
+        // A source file target.
+        let source = temp.path().join("workspace/pkg/script.sh");
+        assert_eq!(
+            run_paths(cache, &source, Path::new("pkg/script.sh"), None),
+            RunPaths {
+                executable: source.clone(),
+                root: x,
+                runfiles: None,
+            }
+        );
+    }
+
+    /// [`publish_for_run`] links the run's outputs again and keeps the
+    /// publication lock; another publisher waits for it (and says so after
+    /// a second).
+    #[test]
+    fn the_run_holds_the_publication_lock_until_it_drops_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().to_path_buf();
+        let bin = "bazel-out/k8-fastbuild/bin";
+        let file = cache.join(format!("actions/a/outputs/{bin}/pkg/tool"));
+        write(&file, "tool");
+        let (published, lock) = publish_for_run(&cache, [file.as_path()]);
+        assert_eq!((published.error, published.linked), (None, 1));
+        let lock = lock.expect("the run holds the lock");
+        let path = crate::worktree::state_directory(&cache).join(PUBLICATION_LOCK);
+        let waiter = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let mut noted = None;
+            let held = lock_publication_file(&path, &mut |_| noted = Some(start.elapsed()))
+                .expect("the lock");
+            (start.elapsed(), noted, held)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(1300));
+        drop(lock);
+        let (waited, noted, _held) = waiter.join().unwrap();
+        assert!(
+            waited >= std::time::Duration::from_millis(1200),
+            "{waited:?}"
+        );
+        assert!(
+            noted.is_some_and(|after| after >= LOCK_NOTE_AFTER),
+            "{noted:?}"
+        );
+    }
+
     /// [`publish`] is O(changed): once its directories are stamped, an
     /// entry the record lists with the output's source and inode is left
     /// alone without inspecting it; anything that changed a directory, or a

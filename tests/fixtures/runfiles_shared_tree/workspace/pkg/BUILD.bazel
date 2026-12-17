@@ -1,0 +1,18 @@
+load(":defs.bzl", "docs", "gen_exe", "link_exe", "text")
+
+package(default_visibility = ["//visibility:public"])
+
+docs(name = "docs")
+
+text(name = "plain")
+
+# Built, but no runfile of anything.
+text(name = "other")
+
+DATA = [":docs", ":plain"]
+
+link_exe(name = "link_tool", src = "probe.sh", data = DATA)
+
+gen_exe(name = "gen_tool", src = "probe.sh", data = DATA)
+
+link_exe(name = "lookup", src = "lookup.sh", data = [":link_tool"])

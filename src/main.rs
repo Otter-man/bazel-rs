@@ -4144,6 +4144,8 @@ fn run_tail(
     // publication lock, which the exec releases (B101): a concurrent
     // command of this workspace cannot relink it before the program starts.
     let outputs = run_outputs(&target, run_under_target.as_ref());
+    let pause = run_pause_hook();
+    pause_at(pause.as_deref(), "waiting", "go");
     let (published, _publication) =
         bazel_rs::output_tree::publish_for_run(cache, outputs.iter().map(PathBuf::as_path));
     if let Some(error) = published.error {
@@ -4151,8 +4153,29 @@ fn run_tail(
             "bazel-rs: warning: the output tree below execroot/ is incomplete: {error}"
         );
     }
+    pause_at(pause.as_deref(), "locked", "release");
     let error = bazel_rs::spawn_lock::exec(&mut process);
     Err(format!("cannot execute {}: {error}", argv[0]))
+}
+
+/// Test hook (tests/runfiles_shared_tree.rs): `BAZEL_RS_TEST_RUN_PAUSE=<dir>`
+/// makes `run` stop before and after its last publication.
+fn run_pause_hook() -> Option<PathBuf> {
+    std::env::var_os("BAZEL_RS_TEST_RUN_PAUSE").map(PathBuf::from)
+}
+
+/// With the hook: write `<dir>/<reached>`, then wait (at most 10 minutes)
+/// for `<dir>/<resume>`.
+fn pause_at(directory: Option<&Path>, reached: &str, resume: &str) {
+    let Some(directory) = directory else {
+        return;
+    };
+    let _ = std::fs::write(directory.join(reached), "");
+    let start = std::time::Instant::now();
+    while !directory.join(resume).exists() && start.elapsed() < std::time::Duration::from_secs(600)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// Where `run` starts `target` (crate::output_tree::run_paths, B101).
