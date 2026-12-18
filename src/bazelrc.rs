@@ -1118,6 +1118,8 @@ fn process_startup_flags(
                 // runs on Linux and macOS, which always have symlinks: no
                 // effect (docs/RC_OPTIONS.md, "Startup options").
                 "windows_enable_symlinks" => {}
+                // Native builds have no server JVM to discover.
+                "autodetect_server_javabase" => {}
                 "home_rc" | "system_rc" | "workspace_rc" => {
                     if enabled {
                         explicit.insert(key.to_owned());
@@ -2262,6 +2264,8 @@ mod tests {
         assert!(state(&[]));
         assert!(!state(&["--noquiet"]));
         assert!(state(&["--noquiet", "--quiet"]));
+        assert!(state(&["--noautodetect_server_javabase"]));
+        assert!(state(&["--autodetect_server_javabase"]));
         // `--[no]experimental_remote_repo_contents_cache` (RemoteStartupOptions):
         // modelled, the last value wins.
         let remote = |startup: &[&str]| {
