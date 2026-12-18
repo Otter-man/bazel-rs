@@ -310,6 +310,8 @@ mod collector {
         pub package_called: Cell<bool>,
         pub package_args: RefCell<PackageArgs>,
         pub custom: RefCell<Vec<PendingCustom>>,
+        pub finalizers: RefCell<Vec<Vec<String>>>,
+        pub finishing: Cell<bool>,
         pub active_macro: RefCell<Option<MacroOwner>>,
         /// The executing symbolic macros, outermost first.
         pub macro_stack: RefCell<Vec<super::MacroStackEntry>>,
@@ -1050,6 +1052,42 @@ fn package_canonical_form(package: &PackageId) -> String {
 
 /// MacroFunction.call: MacroClass.instantiateAndAddMacro and the eager
 /// executeMacroImplementation (packages/MacroClass.java:178-280, 300-420).
+// Keep queued values rooted in the BUILD module across garbage collections.
+// The slot names cannot occur as BUILD identifiers.
+pub(crate) fn queue_finalizer<'v>(
+    eval: &Evaluator<'v, '_, '_>,
+    callable: Value<'v>,
+    args: &Arguments<'v, '_>,
+) -> anyhow::Result<bool> {
+    let ctx = eval
+        .extra
+        .and_then(|x| x.downcast_ref::<Declarations>())
+        .ok_or_else(|| anyhow!("finalizer outside BUILD"))?;
+    if ctx.finishing.get() {
+        if ctx.active_macro.borrow().is_some() {
+            bail!("nested finalizers are unsupported");
+        }
+        return Ok(false);
+    }
+    if ctx.active_macro.borrow().is_some() || ctx.transient.get() {
+        bail!("expected top-level finalizer");
+    }
+    args.no_positional_args(eval.heap())
+        .map_err(|e| anyhow!(e.to_string()))?;
+    let named = args.names_map().map_err(|e| anyhow!(e.to_string()))?;
+    let mut queue = ctx.finalizers.borrow_mut();
+    let slot = format!("finalizer#{}", queue.len());
+    eval.module().set(&slot, callable);
+    let mut keys = Vec::new();
+    for (key, value) in named.iter() {
+        keys.push(key.as_str().to_owned());
+        eval.module()
+            .set(&format!("{slot}:{}", key.as_str()), *value);
+    }
+    queue.push(keys);
+    Ok(true)
+}
+
 pub(crate) fn invoke_symbolic_macro<'v>(
     eval: &mut Evaluator<'v, '_, '_>,
     definition_label: &str,
@@ -1810,7 +1848,8 @@ fn introspection_context<'a>(
         .extra
         .and_then(|extra| extra.downcast_ref::<Declarations>())
         && !context.transient.get()
-        && context.active_macro.borrow().is_none()
+        && (context.active_macro.borrow().is_none()
+            || (context.finishing.get() && context.macro_stack.borrow().len() == 1))
     {
         return Ok(Some(context));
     }
@@ -1825,7 +1864,7 @@ impl Declarations {
     fn sync_existing(&self) -> Arc<crate::existing_rules::Table> {
         let tracker = &self.existing;
         let rules = self.rules.borrow();
-        if tracker.synced_rules.get() < rules.len() {
+        if !self.finishing.get() && tracker.synced_rules.get() < rules.len() {
             let custom = self.custom.borrow();
             let args = Arc::new(self.package_args.borrow().clone());
             let mut next_custom = tracker.synced_custom.get();
@@ -2887,6 +2926,8 @@ fn evaluate_at(
         package_called: Cell::new(false),
         package_args: RefCell::new(repo_defaults),
         custom: RefCell::new(Vec::new()),
+        finalizers: Default::default(),
+        finishing: Default::default(),
         active_macro: RefCell::new(None),
         macro_stack: RefCell::default(),
         deferred_errors: RefCell::default(),
@@ -2923,6 +2964,27 @@ fn evaluate_at(
         // its rules are finished below, and the failure is the result.
         let failure = evaluator
             .eval_module(ast, &globals)
+            .and_then(|result| {
+                if !declarations.finalizers.borrow().is_empty() {
+                    declarations.sync_existing();
+                }
+                declarations.finishing.set(true);
+                for (i, keys) in declarations.finalizers.take().iter().enumerate() {
+                    let slot = format!("finalizer#{i}");
+                    let get = |key: &str| {
+                        module.get(key).ok_or_else(|| {
+                            starlark::Error::new_other(anyhow!("missing finalizer slot {key}"))
+                        })
+                    };
+                    let named = keys
+                        .iter()
+                        .map(|k| Ok((k.as_str(), get(&format!("{slot}:{k}"))?)))
+                        .collect::<starlark::Result<Vec<_>>>()?;
+                    evaluator.eval_function(get(&slot)?, &[], &named)?;
+                }
+                declarations.finishing.set(false);
+                Ok(result)
+            })
             .err()
             .map(|e| format!("{e:#}\n{NATIVE_LOADING_FOOTER}"));
         drop(evaluator);
@@ -4672,6 +4734,8 @@ def legacy():
                 package_called: Cell::new(false),
                 package_args: RefCell::new(PackageArgs::default()),
                 custom: RefCell::new(Vec::new()),
+                finalizers: Default::default(),
+                finishing: Default::default(),
                 active_macro: RefCell::new(None),
                 macro_stack: RefCell::default(),
                 deferred_errors: RefCell::default(),
