@@ -1,3 +1,5 @@
+//! Set BAZEL_RS_LARGE_PACKAGES=1 to multiply both default ceilings by 16.
+//!
 //! Conservative host-allocation profile (BUILD-time preflights, JSON, module
 //! attribute conversion). Module extension preparation uses
 //! [`HostBudget::unbounded`]: Bazel bounds no extension result.
@@ -29,6 +31,10 @@ pub(crate) struct HostBudget {
 
 impl Default for HostBudget {
     fn default() -> Self {
+        if std::env::var_os("BAZEL_RS_LARGE_PACKAGES").as_deref() == Some(std::ffi::OsStr::new("1"))
+        {
+            return Self::with_ceilings(MAX_BYTES * 16, MAX_NODES * 16);
+        }
         Self::with_ceilings(MAX_BYTES, MAX_NODES)
     }
 }
