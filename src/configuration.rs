@@ -228,6 +228,17 @@ pub const OPTIONS: &[OptionDef] = &[
             "Tests select an execution platform matching all constraints of the target platform by default. Instead of using this flag, make sure that all test target platform are registered as execution platforms.",
         ),
     },
+    OptionDef {
+        name: "experimental_propagate_custom_flag",
+        old_name: None,
+        abbrev: None,
+        kind: OptionKind::String,
+        default: "null",
+        allow_multiple: true,
+        non_configurable: false,
+        source: "build/lib/analysis/config/CoreOptions.java",
+        deprecation: None,
+    },
     // JavaOptions (N28b): the Java runtime/language version strings that
     // rules_java's toolchain config_settings select on. Not CoreOptions, so
     // `query` does not accept them (QueryCommand.java:59-67).
@@ -2348,6 +2359,9 @@ pub struct NativeOptions {
         serialize_with = "serialize_labels"
     )]
     pub plugins: Vec<Label>,
+    /// Canonical flag labels paired with whether the selector covers subpackages.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub propagated_flags: Vec<(Label, bool)>,
     /// The no-config configuration of NoConfigTransition
     /// (analysis/config/transitions/NoConfigTransition.java:52-55):
     /// CommonOptions.EMPTY_OPTIONS (analysis/config/CommonOptions.java:32-42),
@@ -2608,6 +2622,7 @@ impl Default for NativeOptions {
             platform_suffix: None,
             java: JavaVersions::default(),
             plugins: Vec::new(),
+            propagated_flags: Vec::new(),
             no_config: false,
             cpu: None,
             host_cpu: None,
@@ -3660,6 +3675,17 @@ impl CommandLineOptions {
                 ("force_pic", OptionValue::Bool(value)) => native.force_pic = value,
                 ("define", OptionValue::Assignments(entries)) => defines.extend(entries),
                 ("platforms", OptionValue::Labels(labels)) => platforms = labels,
+                ("experimental_propagate_custom_flag", OptionValue::String(text)) => {
+                    let pattern = text.strip_suffix("/...");
+                    let flag = match pattern {
+                        Some(prefix) if prefix.ends_with('/') => {
+                            parser(&format!("{prefix}/:__subpackages__"))?
+                        }
+                        Some(prefix) => parser(&format!("{prefix}:__subpackages__"))?,
+                        None => parser(&text)?,
+                    };
+                    native.propagated_flags.push((flag, pattern.is_some()));
+                }
                 ("plugin", OptionValue::Labels(labels)) => native.plugins.extend(labels),
                 ("host_platform", OptionValue::Label(label)) => native.host_platform = label,
                 ("use_target_platform_for_tests", OptionValue::Bool(value)) => {
@@ -4368,6 +4394,23 @@ mod tests {
             Configuration::new(no_config, BTreeMap::new()).id,
             default.id
         );
+    }
+
+    #[test]
+    fn propagation_selectors_accumulate_and_change_configuration_identity() {
+        let options = parsed(&[
+            "--experimental_propagate_custom_flag=//pkg:flag",
+            "--experimental_propagate_custom_flag=//tools/...",
+            "--experimental_propagate_custom_flag=//...",
+        ])
+        .unwrap();
+        let flags = &options.native.propagated_flags;
+        assert_eq!(flags.len(), 3);
+        assert!(!flags[0].1);
+        assert_eq!(flags[0].0.name.as_str(), "flag");
+        assert!(flags[1].1 && flags[1].0.package.as_str() == "tools");
+        assert!(flags[2].1 && flags[2].0.package.is_empty());
+        assert_ne!(options.id, Configuration::default().id);
     }
 
     #[test]

@@ -692,6 +692,7 @@ pub fn exec_transition(
         // JavaOptions.java:351-353: plugins are built in exec configuration;
         // propagating the flag would introduce cycles.
         plugins: Vec::new(),
+        propagated_flags: from.native.propagated_flags.clone(),
         // An exec edge of a no-config target has no execution platform and
         // never reaches here (ExecutionTransitionFactory.java:192-197).
         no_config: false,

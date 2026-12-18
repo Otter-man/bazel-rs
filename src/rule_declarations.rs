@@ -147,19 +147,25 @@ mod values {
     #[starlark_value(type = "ExecTransitionFactory")]
     impl<'v> StarlarkValue<'v> for ExecTransition {
         fn get_attr(&self, name: &str, heap: Heap<'v>) -> Option<Value<'v>> {
-            and_then(name, heap, "ExecTransitionFactory")
+            (name == "and_then").then(|| {
+                heap.alloc(AndThen {
+                    receiver: "ExecTransitionFactory",
+                    default_exec: self.exec_group.is_none(),
+                })
+            })
         }
         fn dir_attr(&self) -> Vec<String> {
             vec!["and_then".to_owned()]
         }
     }
 
-    /// `transition.and_then` (ConfigurationTransitionApi.java:37-56): the method
-    /// shape exists; composing transitions is not implemented natively.
+    /// `transition.and_then` (ConfigurationTransitionApi.java:37-56): a default
+    /// execution transition followed by a Starlark patch.
     #[derive(Clone, Debug, ProvidesStaticType, NoSerialize, Allocative, StarlarkPagablePanic)]
     pub(crate) struct AndThen {
         #[allocative(skip)]
         pub receiver: &'static str,
+        pub default_exec: bool,
     }
     starlark_simple_value!(AndThen);
 
@@ -174,11 +180,33 @@ mod values {
         fn invoke(
             &self,
             _me: Value<'v>,
-            _args: &Arguments<'v, '_>,
-            _eval: &mut Evaluator<'v, '_, '_>,
+            args: &Arguments<'v, '_>,
+            eval: &mut Evaluator<'v, '_, '_>,
         ) -> starlark::Result<Value<'v>> {
+            if self.default_exec {
+                args.no_named_args()?;
+                let value = args.positional1(eval.heap())?;
+                if let Some(t) = Transition::from_value(value)
+                    && !t.analysis_test
+                    && !t.after_exec
+                {
+                    return Ok(eval.heap().alloc(TransitionGen {
+                        after_exec: true,
+                        implementation: t.implementation.to_value(),
+                        settings: Value::new_none(),
+                        analysis_test: false,
+                        inputs: t.inputs.clone(),
+                        outputs: t.outputs.clone(),
+                        definition: t.definition.clone(),
+                        canonical_inputs: t.canonical_inputs.clone(),
+                        canonical_outputs: t.canonical_outputs.clone(),
+                        location: t.location.clone(),
+                        id: next_transition_id(),
+                    }));
+                }
+            }
             Err(starlark::Error::new_other(anyhow!(
-                "transition.and_then() composition is not implemented in the native profile"
+                "and_then currently requires config.exec() followed by a Starlark transition"
             )))
         }
     }
@@ -188,7 +216,12 @@ mod values {
         heap: Heap<'v>,
         receiver: &'static str,
     ) -> Option<Value<'v>> {
-        (name == "and_then").then(|| heap.alloc(AndThen { receiver }))
+        (name == "and_then").then(|| {
+            heap.alloc(AndThen {
+                receiver,
+                default_exec: false,
+            })
+        })
     }
 
     /// `config.target()` / `config.none()` (NoTransition.Factory / NoConfigTransition.Factory).
@@ -295,6 +328,9 @@ mod values {
     )]
     #[repr(C)]
     pub(crate) struct TransitionGen<V> {
+        #[trace(unsafe_ignore)]
+        #[freeze(identity)]
+        pub after_exec: bool,
         pub implementation: V,
         /// `analysis_test_transition(settings=...)`: the retained frozen-safe
         /// settings dictionary; `None` for `transition()`.
@@ -1191,6 +1227,9 @@ pub(crate) fn attribute_cfg(value: Value<'_>, disable_host: bool) -> anyhow::Res
 /// Classify a rule `cfg` value (StarlarkRuleClassFunctions.convertConfig, :1240-1277).
 /// The exec transition is attribute-only (TransitionType.ATTRIBUTE).
 pub(crate) fn rule_cfg(value: Value<'_>) -> anyhow::Result<Cfg> {
+    if Transition::from_value(value).is_some_and(|t| t.after_exec) {
+        bail!("an execution transition can only be applied to an attribute");
+    }
     if value.is_none() {
         return Ok(Cfg::Target);
     }
@@ -1567,6 +1606,7 @@ mod declaration_globals {
             let canonical_inputs = canonical_settings(eval, &inputs)?;
             let canonical_outputs = canonical_settings(eval, &outputs)?;
             Ok(eval.heap().alloc(TransitionGen {
+                after_exec: false,
                 implementation,
                 settings: Value::new_none(),
                 analysis_test: false,
@@ -1630,6 +1670,7 @@ mod declaration_globals {
             let settings = eval.heap().alloc(AllocDict(entries));
             let canonical_outputs = canonical_settings(eval, &outputs)?;
             Ok(eval.heap().alloc(TransitionGen {
+                after_exec: false,
                 implementation: Value::new_none(),
                 settings,
                 analysis_test: true,

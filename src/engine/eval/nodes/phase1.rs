@@ -534,7 +534,20 @@ pub(crate) trait Phase1: Host {
                 // attribute (its values do not depend on the edge).
                 EdgeCfg::Starlark(attribute) => {
                     let dependency = self.resolve_rule_src(&rule, &edge.label)?;
-                    let id = self.attribute_transition(&rule, config, attribute, &dependency)?;
+                    // The second transition reads exec settings but still sees the
+                    // attributes of the declaring rule.
+                    let after_exec = rule
+                        .custom
+                        .as_ref()
+                        .and_then(|c| c.transitions.get(attribute))
+                        .and_then(|t| crate::rule_declarations::Transition::from_value(t.value()))
+                        .is_some_and(|t| t.after_exec);
+                    let from = if after_exec && uses_toolchains {
+                        self.exec_configuration(&rule, config, toolchain_context.as_ref())?
+                    } else {
+                        config
+                    };
+                    let id = self.attribute_transition(&rule, from, attribute, &dependency)?;
                     attribute_configs.insert(attribute.clone(), Arc::clone(&id));
                     EdgeConfigurations::Transition(id)
                 }
@@ -2035,9 +2048,8 @@ pub(crate) trait Phase1: Host {
             .collect::<BTreeSet<_>>();
         labels.extend(self.configuration(config).starlark.keys().cloned());
         // --incompatible_exclude_starlark_flags_from_exec_config: only the
-        // flags explicitly scoped "universal" or "project" propagate
-        // (FunctionTransitionUtil.getExecPropagatingStarlarkFlags, :253-290;
-        // `--experimental_propagate_custom_flag` is not modelled).
+        // explicitly selected flags or universal/project flags propagate.
+        // An explicit target scope takes precedence over the command line.
         let exclude = self
             .configuration(config)
             .native
@@ -2046,7 +2058,29 @@ pub(crate) trait Phase1: Host {
         let mut flags = BTreeSet::new();
         for label in labels {
             let reset = if exclude {
-                !self.flag_propagates_when_excluded(&label)?
+                let selected = self
+                    .configuration(config)
+                    .native
+                    .propagated_flags
+                    .iter()
+                    .any(|(flag, subtree)| {
+                        if *subtree {
+                            flag.repository == label.repository
+                                && (flag.package.is_empty()
+                                    || flag.package == label.package
+                                    || label
+                                        .package
+                                        .strip_prefix(flag.package.as_str())
+                                        .is_some_and(|rest| rest.starts_with('/')))
+                        } else {
+                            flag == &label
+                        }
+                    });
+                if selected {
+                    self.flag_scope(&label)?
+                } else {
+                    !self.flag_propagates_when_excluded(&label)?
+                }
             } else {
                 self.flag_scope(&label)?
             };

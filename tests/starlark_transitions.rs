@@ -1422,3 +1422,49 @@ bad_rule(name = "bad", v = V)
             .contains("Invalid value type for option 'java_runtime_version'"),
     );
 }
+
+#[test]
+fn exec_then_patch_selectively_propagates_flags() {
+    let ws = Workspace::new(&[
+        (
+            "BUILD.bazel",
+            r#"load(":defs.bzl", "flag", "leaf", "parent")
+flag(name="keep", build_setting_default="no")
+flag(name="drop", build_setting_default="no")
+leaf(name="leaf")
+parent(name="parent", child=":leaf")
+"#,
+        ),
+        (
+            "defs.bzl",
+            r#"mode = "//command_line_option:compilation_mode"
+def _patch(settings, attr):
+    if str(settings[mode]) != "opt" or settings["//:keep"] != "yes" or settings["//:drop"] != "no":
+        fail("bad exec settings: " + str(settings))
+    return {mode: attr.new_mode}
+patch = transition(implementation=_patch, inputs=[mode, "//:keep", "//:drop"], outputs=[mode])
+def _leaf(ctx):
+    if ctx.var["COMPILATION_MODE"] != "dbg":
+        fail("bad mode")
+    return []
+leaf = rule(implementation=_leaf)
+def _empty(ctx):
+    return []
+flag = rule(implementation=_empty, build_setting=config.string(flag=True))
+parent = rule(implementation=_empty, attrs={
+    "new_mode": attr.string(default="dbg"),
+    "child": attr.label(cfg=config.exec().and_then(patch)),
+    "_allowlist_function_transition": attr.label(default="//tools/allowlists/function_transition_allowlist"),
+})
+"#,
+        ),
+    ]);
+    ws.built(&[
+        "--host_platform=//p:linux",
+        "--incompatible_exclude_starlark_flags_from_exec_config",
+        "--experimental_propagate_custom_flag=//:keep",
+        "--//:keep=yes",
+        "--//:drop=yes",
+        "//:parent",
+    ]);
+}
