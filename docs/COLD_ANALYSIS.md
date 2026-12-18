@@ -1087,7 +1087,8 @@ the cursor did for nothing):
    happened since the last pass, or when the scan added new delegations;
    otherwise the pass would flush nothing. Soundness: `dry` only grows, and
    its every mutation is an insert through the wrapper (it has no
-   `DerefMut`; the compiler finds each writer). After a pass, every pending
+   `DerefMut`, and its fields are private to `engine/dry_map.rs`; the
+   compiler finds each writer). After a pass, every pending
    delegation's owner was absent when the pass visited it. An owner can
    appear later only through an insert, and the pass's own inserts count
    too, which covers a delegation whose owner is another one's requested

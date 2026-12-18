@@ -256,9 +256,10 @@ pub(super) struct Tracker {
 }
 
 impl Tracker {
-    /// Drop the lookup tables of keys and edges once nothing is reached any
-    /// more (the end of phase 2; memory): a key reached later gets a new
-    /// id, an edge may repeat.
+    /// Drop the lookup table of edges once nothing is reached any more (the
+    /// end of phase 2; memory): an edge recorded later may repeat. Keys and
+    /// packages keep their ids (`key_ids` and `package_ids` stay); a new
+    /// instance still drops a replay's id caches.
     pub(super) fn compact(&mut self) {
         self.edge_set = FxHashSet::default();
         self.compacted = true;
@@ -759,6 +760,11 @@ impl TapeReplay {
         if let Some(&id) = self.key_ids.get(slot)
             && id != u32::MAX
         {
+            debug_assert_eq!(
+                tracker.key_ids.get(&tracker.keys, &self.tables.keys[slot]),
+                Some(id),
+                "a replay's cached key id is not the tracker's"
+            );
             return id;
         }
         let id = tracker.key_ref(&self.tables.keys[slot]);
@@ -776,6 +782,17 @@ impl TapeReplay {
         if let Some(&id) = self.label_packages.get(slot)
             && id != u32::MAX
         {
+            debug_assert_eq!(
+                tracker
+                    .package_ids
+                    .get(&PackageParts {
+                        repository: &self.tables.labels[slot].repository,
+                        package: &self.tables.labels[slot].package,
+                    })
+                    .copied(),
+                Some(id),
+                "a replay's cached package id is not the tracker's"
+            );
             return id;
         }
         let name = &self.tables.labels[slot];

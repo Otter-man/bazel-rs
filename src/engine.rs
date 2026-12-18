@@ -37,6 +37,7 @@ mod compatibility;
 pub mod cquery;
 mod cquery_presentation;
 mod delta;
+mod dry_map;
 mod eval;
 mod genquery;
 mod incremental;
@@ -415,52 +416,8 @@ impl Declared {
 /// A lookup-only map by configured target key (never iterated where the
 /// order is observed).
 type KeyMap<V> = crate::fast_hash::FxHashMap<ConfiguredTargetKey, V>;
+use dry_map::DryMap;
 type ResolvedInputs = Vec<Artifact>;
-
-/// [`ActionPlanning::dry`]: the planned keys' files. It notes whether a
-/// key it watches was inserted: [`Engine::flush_delegations`] watches the
-/// owners of the pending delegations and passes over them again only when
-/// one arrived (a pass otherwise flushes nothing). Reads go through
-/// `Deref`; every write is an insert here (no `DerefMut`).
-#[derive(Default)]
-struct DryMap {
-    map: KeyMap<Artifacts>,
-    /// The keys whose insert sets `arrived`.
-    watched: crate::fast_hash::FxHashSet<ConfiguredTargetKey>,
-    /// A watched key was inserted since [`Self::take_arrived`].
-    arrived: bool,
-}
-
-impl std::ops::Deref for DryMap {
-    type Target = KeyMap<Artifacts>;
-    fn deref(&self) -> &KeyMap<Artifacts> {
-        &self.map
-    }
-}
-
-impl DryMap {
-    fn insert(&mut self, key: ConfiguredTargetKey, artifacts: Artifacts) -> Option<Artifacts> {
-        if !self.arrived && !self.watched.is_empty() && self.watched.contains(&key) {
-            self.arrived = true;
-        }
-        self.map.insert(key, artifacts)
-    }
-
-    fn reserve(&mut self, additional: usize) {
-        self.map.reserve(additional);
-    }
-
-    /// Watch exactly `keys` from now on.
-    fn watch_only<'k>(&mut self, keys: impl IntoIterator<Item = &'k ConfiguredTargetKey>) {
-        self.watched.clear();
-        self.watched.extend(keys.into_iter().cloned());
-    }
-
-    /// Whether a watched key was inserted since the last call.
-    fn take_arrived(&mut self) -> bool {
-        std::mem::take(&mut self.arrived)
-    }
-}
 
 /// One shared copy of each distinct transitive repository closure
 /// (`PreparedTarget::transitive`, `ActionPlanning::repositories`): most
@@ -16818,7 +16775,7 @@ mod tests {
         assert!(state.delegated_keys.is_empty());
         // Neither an unrelated key nor nothing makes a pass.
         state.dry.insert(key("x"), files());
-        assert!(!state.dry.arrived);
+        assert!(!state.dry.arrived());
         flush_recorded_delegations(&recorded, &mut state);
         assert!(state.delegated_keys.is_empty());
         // `c` arrives: the pass flushes `b` (after it visited `a`), whose
@@ -16826,10 +16783,10 @@ mod tests {
         state.dry.insert(key("c"), files());
         flush_recorded_delegations(&recorded, &mut state);
         assert_eq!(std::mem::take(&mut state.delegated_keys), [key("b")]);
-        assert!(state.dry.arrived);
+        assert!(state.dry.arrived());
         flush_recorded_delegations(&recorded, &mut state);
         assert_eq!(std::mem::take(&mut state.delegated_keys), [key("a")]);
-        assert!(state.delegations.is_empty() && state.dry.watched.is_empty());
+        assert!(state.delegations.is_empty() && state.dry.watched() == 0);
         assert!(state.dry.contains_key(&key("a")) && state.dry.contains_key(&key("b")));
         // A delegation recorded once its owner is planned is flushed at once.
         let recorded: BTreeMap<_, _> = recorded.into_iter().chain([(key("d"), key("x"))]).collect();
