@@ -12,6 +12,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+// Darwin posix_spawn_file_actions_adddup2 rejects descriptors >= OPEN_MAX
+// even when RLIMIT_NOFILE allows them. Keep the low range free for spawn
+// pipes and logs. Watch descriptors never cross exec.
+const SPAWN_LIMIT: i32 = 10240;
+
 static OPEN: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Default, Clone)]
@@ -64,6 +69,12 @@ impl Tree {
     fn register(root: &Path) -> io::Result<Self> {
         let limit = nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_NOFILE)?.0;
         let budget = (limit as usize / 4).min(65536);
+        let high = limit as usize >= SPAWN_LIMIT as usize + budget;
+        let budget = if high {
+            budget
+        } else {
+            budget.min(SPAWN_LIMIT as usize / 4)
+        };
         let info = fs::symlink_metadata(root)?;
         let mut tree = Self {
             queue: Kqueue::new()?,
@@ -76,6 +87,11 @@ impl Tree {
                 .read(true)
                 .custom_flags(libc::O_EVTONLY | libc::O_NOFOLLOW)
                 .open(&path)?;
+            let file = if high {
+                File::from(rustix::io::fcntl_dupfd_cloexec(file, SPAWN_LIMIT)?)
+            } else {
+                file
+            };
             let info = file.metadata()?;
             let directory = info.is_dir();
             let change = event(file.as_raw_fd(), tree.files.len());
@@ -208,6 +224,23 @@ mod tests {
         fs::write(sdk.join("12"), "xyz").unwrap();
         assert!(!unchanged(&first, Some(&cache)));
         assert!(!unchanged(&first, Some(&cache)));
+    }
+
+    #[test]
+    fn watches_leave_spawn_descriptors_available() {
+        let limit = nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_NOFILE)
+            .unwrap()
+            .0;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let tree = Tree::register(&root).unwrap();
+        if limit >= 2 * SPAWN_LIMIT as u64 {
+            assert!(tree.files[0].0.as_raw_fd() >= SPAWN_LIMIT);
+        }
+        let output = std::process::Command::new("/usr/bin/true")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
     }
 
     #[test]

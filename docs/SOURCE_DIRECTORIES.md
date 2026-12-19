@@ -213,3 +213,8 @@ descriptor limit, a content or namespace change or a poll failure selects the fu
 check. Live workspace directories always use the full check.
 
 For an attribute or link count event alone, the executor checks the open file descriptor. A change in mode, length or modification time triggers full validation. A write always triggers full validation.
+
+Darwin limits spawn redirections to descriptors below 10,240. When the
+soft limit permits it, the executor moves watch descriptors above that
+range with F_DUPFD_CLOEXEC. With a lower limit it caps the watch budget
+at one quarter of the smaller limit.
