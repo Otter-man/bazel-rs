@@ -1,6 +1,6 @@
 //! A macOS change detector for large, published source directories.
 //! Keep descriptors for both files and directories. Directory timestamps
-//! alone miss edits to an existing file. Any event or error permanently
+//! alone miss edits to an existing file. Any relevant change or error permanently
 //! disables the shortcut for this value.
 use super::{SourceDirectory, read_source_directory, repository_tree_file};
 use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
@@ -27,7 +27,7 @@ impl Eq for Watch {}
 
 struct Tree {
     queue: Kqueue,
-    files: Vec<File>,
+    files: Vec<(File, Attributes)>,
     root_id: (u64, u64),
 }
 
@@ -37,7 +37,13 @@ impl Drop for Tree {
     }
 }
 
-fn event(fd: i32) -> KEvent {
+#[derive(PartialEq)]
+struct Attributes(u32, u64, i64, i64);
+fn attributes(m: &fs::Metadata) -> Attributes {
+    Attributes(m.mode(), m.len(), m.mtime(), m.mtime_nsec())
+}
+
+fn event(fd: i32, index: usize) -> KEvent {
     KEvent::new(
         fd as usize,
         EventFilter::EVFILT_VNODE,
@@ -50,7 +56,7 @@ fn event(fd: i32) -> KEvent {
             | FilterFlag::NOTE_ATTRIB
             | FilterFlag::NOTE_LINK,
         0,
-        0,
+        index as _,
     )
 }
 
@@ -70,13 +76,14 @@ impl Tree {
                 .read(true)
                 .custom_flags(libc::O_EVTONLY | libc::O_NOFOLLOW)
                 .open(&path)?;
-            let directory = file.metadata()?.is_dir();
-            let change = event(file.as_raw_fd());
+            let info = file.metadata()?;
+            let directory = info.is_dir();
+            let change = event(file.as_raw_fd(), tree.files.len());
             OPEN.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n < budget).then_some(n + 1)
             })
             .map_err(|_| io::Error::other("directory watch budget exhausted"))?;
-            tree.files.push(file);
+            tree.files.push((file, attributes(&info)));
             tree.queue.kevent(&[change], &mut [], None)?;
             if directory {
                 // Register before listing, so changes during enumeration are visible.
@@ -106,19 +113,52 @@ impl Tree {
     }
 
     fn unchanged(&self, root: &Path) -> bool {
-        let mut events = [event(0)];
-        fs::symlink_metadata(root).is_ok_and(|m| (m.dev(), m.ino()) == self.root_id)
-            && matches!(
-                self.queue.kevent(
-                    &[],
-                    &mut events,
-                    Some(libc::timespec {
-                        tv_sec: 0,
-                        tv_nsec: 0
-                    })
-                ),
-                Ok(0)
-            )
+        if !fs::symlink_metadata(root).is_ok_and(|m| (m.dev(), m.ino()) == self.root_id) {
+            return false;
+        }
+        // macOS reports attribute changes even when the file bytes and
+        // permissions remain intact. Check only those descriptors. Never
+        // discard a write coalesced with a metadata notification.
+        let mut events = [event(0, 0); 64];
+        let mut remaining = self.files.len();
+        loop {
+            let Ok(count) = self.queue.kevent(
+                &[],
+                &mut events,
+                Some(libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                }),
+            ) else {
+                return false;
+            };
+            if count == 0 {
+                return true;
+            }
+            if count > remaining {
+                return false;
+            }
+            remaining -= count;
+            for event in &events[..count] {
+                let flags = event.fflags();
+                if event
+                    .flags()
+                    .intersects(EvFlags::EV_ERROR | EvFlags::EV_EOF)
+                    || flags.is_empty()
+                    || !(FilterFlag::NOTE_ATTRIB | FilterFlag::NOTE_LINK).contains(flags)
+                {
+                    return false;
+                }
+                let Some((file, before)) = self.files.get(event.udata() as usize) else {
+                    return false;
+                };
+                if event.ident() != file.as_raw_fd() as usize
+                    || !file.metadata().is_ok_and(|m| attributes(&m) == *before)
+                {
+                    return false;
+                }
+            }
+        }
     }
 }
 
@@ -168,6 +208,25 @@ mod tests {
         fs::write(sdk.join("12"), "xyz").unwrap();
         assert!(!unchanged(&first, Some(&cache)));
         assert!(!unchanged(&first, Some(&cache)));
+    }
+
+    #[test]
+    fn metadata_noise_does_not_mask_writes_or_mode_changes() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let path = root.join("header");
+        fs::write(&path, "abc").unwrap();
+        let watch = Tree::register(&root).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions();
+        fs::set_permissions(&path, mode.clone()).unwrap();
+        assert!(watch.unchanged(&root));
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode.mode() ^ 0o100)).unwrap();
+        assert!(!watch.unchanged(&root));
+        let watch = Tree::register(&root).unwrap();
+        fs::write(&path, "def").unwrap();
+        fs::set_permissions(&path, mode).unwrap();
+        assert!(!watch.unchanged(&root));
     }
 
     #[test]

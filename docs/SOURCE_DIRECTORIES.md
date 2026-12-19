@@ -209,5 +209,7 @@ dangling links, the executor can monitor the files and directories through
 kqueue. It registers each directory before listing it and repeats the full
 content check after registration. Only an unchanged root and an empty
 event queue permit reuse. An external link, a registration failure, a
-descriptor limit, a filesystem event or a poll failure selects the full
+descriptor limit, a content or namespace change or a poll failure selects the full
 check. Live workspace directories always use the full check.
+
+For an attribute or link count event alone, the executor checks the open file descriptor. A change in mode, length or modification time triggers full validation. A write always triggers full validation.
