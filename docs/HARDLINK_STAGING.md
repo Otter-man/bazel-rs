@@ -578,7 +578,7 @@ an expected symlink with the expected target goes — and only the missing
 inputs are created). Native execution roots now do the same
 (`src/action/reuse.rs`): while a scheduler executes a graph on a cache
 (`StashScope`), the execution root of a successful local process action
-(standalone, processwrapper-sandbox, the Landlock sandbox; not the namespace
+(standalone, processwrapper-sandbox, Darwin and Landlock sandboxes; not the namespace
 sandbox, not workers, Java or `--sandbox_debug`; a sandboxed spawn's source
 directory input is a symlink that is made again, docs/SOURCE_DIRECTORIES.md)
 is stashed with what staging
@@ -590,7 +590,7 @@ exactly what staging places now: a symlink whose text (`readlinkat`) is the
 tree file's path, a regular file in the recorded state of the same store
 file (staging then also checks that store file is valid and still that
 inode), a directory an input lies below with the mode this process creates
-directories with (the umask from `/proc/self/status`). Everything else —
+directories with (the umask from `/proc/self/status` on Linux or a private mode probe on macOS). Everything else —
 outputs, parameter files, logs, what the process created, an input it
 replaced, directories no input needs — goes; any error drops the stash and
 stages into a fresh root. Kept inputs are checked exactly like new ones

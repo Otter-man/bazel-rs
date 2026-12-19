@@ -370,10 +370,19 @@ fn in_scope(cache_root: &Path) -> bool {
 }
 
 /// The mode of a directory this process creates (0777 without the umask,
-/// read from /proc/self/status: setting the umask to read it would race
+/// read from /proc on Linux or probed on macOS: changing the umask would race
 /// with other threads creating files).
 fn directory_mode() -> Option<u32> {
     static MODE: OnceLock<Option<u32>> = OnceLock::new();
+    #[cfg(target_os = "macos")]
+    return *MODE.get_or_init(|| {
+        // Probe a private directory without ever changing the process umask.
+        let tmp = tempfile::tempdir().ok()?;
+        let child = tmp.path().join("mode");
+        fs::create_dir(&child).ok()?;
+        Some(fs::symlink_metadata(child).ok()?.mode() & 0o7777)
+    });
+    #[cfg(not(target_os = "macos"))]
     *MODE.get_or_init(|| {
         let status = fs::read_to_string("/proc/self/status").ok()?;
         let umask = status
@@ -477,6 +486,33 @@ pub(super) fn take(cache_root: &Path, mnemonic: &str, id: &str) -> Option<Stash>
     Some(list.remove(position))
 }
 
+/// Keep the verified inputs of a persistent worker in its own private
+/// root. Never hand its working directory to a different process.
+pub(super) fn worker_inputs(staged: &[StagedFile]) -> Stash {
+    Stash {
+        work: PathBuf::new(),
+        owner: String::new(),
+        recorded: Recorded::default(),
+        placed: placements(staged),
+    }
+}
+
+fn placements(staged: &[StagedFile]) -> Kept {
+    staged
+        .iter()
+        .map(|file| {
+            let placed = match file.tree_link {
+                Some(_) => Placed::TreeLink(file.blob.clone()),
+                None => Placed::Blob {
+                    blob: file.blob.clone(),
+                    state: file.state,
+                },
+            };
+            (file.destination.clone(), placed)
+        })
+        .collect()
+}
+
 /// Stash the work directory `work` of a successful action (its execution
 /// root holding `staged`); `false` when it is not kept (the caller removes
 /// it): the scope ended, enough are stashed, or its other entries (the
@@ -515,19 +551,7 @@ pub(super) fn put(
             return false;
         }
     }
-    let placed = staged
-        .iter()
-        .map(|file| {
-            let placed = match file.tree_link {
-                Some(_) => Placed::TreeLink(file.blob.clone()),
-                None => Placed::Blob {
-                    blob: file.blob.clone(),
-                    state: file.state,
-                },
-            };
-            (file.destination.clone(), placed)
-        })
-        .collect();
+    let placed = placements(staged);
     let mut stashes = stashes().lock().unwrap_or_else(|e| e.into_inner());
     // The scope again, under the stashes' lock: the last scope's end
     // decrements its count before it takes this lock to remove the

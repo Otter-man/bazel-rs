@@ -163,7 +163,9 @@ mod owned {
         Dict(crate::depset_items::DictItem),
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Allocative)]
+    #[derive(
+        Clone, Copy, Debug, PartialEq, Eq, Allocative, Hash, serde::Serialize, serde::Deserialize,
+    )]
     pub(crate) enum Order {
         Default,
         Postorder,

@@ -2051,7 +2051,7 @@ mapped = rule(implementation = _mapped, attrs = {"names": attr.label(allow_singl
 
 def _unportable(ctx):
     d = _tree(ctx)
-    files = depset([ctx.file.names])
+    files = depset([ctx.file.names.path])
     out = ctx.actions.declare_file(ctx.label.name + ".list")
     args = ctx.actions.args()
     args.add_all([d], map_each = lambda f: str(len(files.to_list())) + f.basename, allow_closure = True)
@@ -2072,7 +2072,7 @@ const MAPPED_BUILD: &str = "load(':defs.bzl', 'mapped', 'unportable')\nmapped(na
 /// on the tree's current contents (a source edit that changes the tree's
 /// files is a hit whose expansion sees the new files), and an edit of a
 /// module the functions read misses. A closure capturing a value with no
-/// portable form (a depset) keeps the plan unsaved.
+/// portable form (a string depset) keeps the plan unsaved.
 #[test]
 fn map_each_plans_save_and_hit() {
     let twin = fixture();
@@ -2080,7 +2080,7 @@ fn map_each_plans_save_and_hit() {
     twin.write("mapped/consts.bzl", "SUFFIX = 's1'\n");
     twin.write("mapped/names.txt", "a.txt b.txt\n");
     twin.write("mapped/BUILD.bazel", MAPPED_BUILD);
-    let args = &["build", "//mapped:m"];
+    let args = &["build", "--cpu=k8", "//mapped:m"];
     let mut saved = twin.same(args, &[]);
     if saved.line("saved ").is_none() {
         saved = twin.same(args, &[]);
@@ -2151,7 +2151,7 @@ fn map_each_plans_save_and_hit() {
         built_output(&twin, ON, &hit.on),
         expected(&["a.txt", "c.txt", "d.txt"], "s2")
     );
-    // A captured depset has no portable form.
+    // A captured string depset has no portable form.
     for _ in 0..2 {
         twin.same(&["build", "//mapped:u"], &[])
             .assert_success()
@@ -2239,10 +2239,12 @@ layer = rule(implementation = _layer, attrs = {"tier": attr.label(providers = [P
 def _unportable(ctx):
     d = ctx.actions.declare_directory(ctx.label.name + "_dir")
     ctx.actions.run_shell(outputs = [d], command = "mkdir -p {d} && echo x > {d}/x".format(d = d.path))
-    holder = struct(files = depset([ctx.file.names]))
+    leaf = depset([ctx.file.names])
+    files = depset([ctx.file.names], transitive = [leaf], order = "preorder")
+    holder = struct(files = files, alias = files, other = depset([ctx.file.names]))
     out = ctx.actions.declare_file(ctx.label.name + ".list")
     args = ctx.actions.args()
-    args.add_all([d], map_each = lambda f: str(holder.files) + f.basename, allow_closure = True)
+    args.add_all([d], map_each = lambda f: str(holder.files == holder.alias) + str(holder.files == holder.other) + holder.files.to_list()[0].basename + f.basename, allow_closure = True)
     ctx.actions.run_shell(outputs = [out], inputs = [d], arguments = [args], command = "echo \"$@\" > " + out.path)
     return [DefaultInfo(files = depset([out]))]
 
@@ -2306,7 +2308,7 @@ refused(name = "twice", kind = "twice")
 /// produce (a source edit that changes the tree's files maps the new
 /// files), and edits of what the captured values were computed from (the
 /// module defining them, the tier's attribute) miss. A struct holding a
-/// depset keeps the plan unsaved.
+/// file depset can also be saved.
 #[test]
 fn map_each_closures_capturing_structs_save_and_hit() {
     let twin = fixture();
@@ -2381,12 +2383,15 @@ fn map_each_closures_capturing_structs_save_and_hit() {
     let hit = twin.same(args, &[]);
     hit.assert_hit();
     check(&hit, "7", ".xz", &["a.txt", "c.txt"]);
-    // A struct holding a depset has no portable form.
-    for _ in 0..2 {
-        twin.same(&["build", "//captured:u"], &[])
-            .assert_success()
-            .assert_not_saved("map-each-deferred");
-    }
+    // Captured file depsets preserve membership and identity on replay.
+    let args = &["build", "//captured:u"];
+    twin.same(args, &[]).assert_saved().assert_success();
+    let pair = twin.same(args, &[]);
+    pair.assert_hit().assert_success();
+    assert_eq!(
+        built_output(&twin, ON, &pair.on).trim(),
+        "TrueFalsenames.txtx"
+    );
     // P8 review F1: a captured list reused ~100 levels below each previous
     // use (~13,000 levels deep) is refused cleanly, not a stack overflow;
     // F2: a function captured twice (`a == b` would turn False on a hit).

@@ -130,8 +130,7 @@ the spawn).
   the links as they are). B40: bazel_lib's `copy_to_directory` does not
   descend such a link, so OpenROAD's clang resource directory holds only
   `lib/`, as genuine's. The spawn reads the live directory, so the
-  directory is read again in full after the spawn (not from the per-process
-  memo, like a test's live sources) and a change while it ran fails the
+  executor checks the directory after the spawn. A change while it ran fails the
   action (`source directory P changed while it was being staged`). A
   reused execution root (docs/HARDLINK_STAGING.md "Execution-root reuse")
   keeps nothing at the link's path: whatever a stashed root holds there (a
@@ -202,3 +201,13 @@ execution root; warm = one lstat per file plus the persistent digest memo (no
 hashing); a change re-hashes that file and stages the directory again. The
 ~/code npm package directories hold at most 1,206 files (pnpm; webpack 730,
 es5-ext 431).
+
+## macOS directory verification
+
+For a published repository directory with at least 128 files and no
+dangling links, the executor can monitor the files and directories through
+kqueue. It registers each directory before listing it and repeats the full
+content check after registration. Only an unchanged root and an empty
+event queue permit reuse. An external link, a registration failure, a
+descriptor limit, a filesystem event or a poll failure selects the full
+check. Live workspace directories always use the full check.

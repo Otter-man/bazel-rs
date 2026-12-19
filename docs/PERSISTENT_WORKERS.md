@@ -167,10 +167,10 @@ identifies the tools.
   keys use `multiplex-worker-...`.
   - bazel-rs has no shared execution root, so every worker uses genuine's
     sandboxed-worker layout (`SandboxedWorker` / `WorkerExecRoot`).
-  - Before each request the directory is emptied, keeping the directory
-    itself because it is the worker's cwd. The spawn's inputs are then
-    hardlink-staged into it, exactly like a sandboxed spawn's
-    (docs/HARDLINK_STAGING.md).
+  - Between requests the executor checks the working directory against the
+    next input set. It retains matching links and removes old outputs,
+    parameter files and other files. If the check fails, it clears the
+    directory before staging inputs. See [input staging](HARDLINK_STAGING.md).
   - A worker that is not sandboxed runs in genuine's shared execution
     root, where a tool can read outputs it was not given. bazel-rs stages
     the other outputs of each input's producing action as well (they are
@@ -180,9 +180,6 @@ identifies the tools.
     inputs: not in the WorkRequest, not in the action key.
   - The staged-inode check runs after the response.
   - Outputs are published from the directory as for any spawn.
-  - The worker's own executable and jars are re-linked to the same
-    content-store inode on every request, so a running process that reopens
-    them sees identical bytes.
 - **`--worker_sandboxing`.** The worker is started through the Landlock
   sandbox worker in `--exec` mode (`crate::sandbox::wrap_worker`).
   - The ruleset is the sandboxed strategy's: the working directory, TMPDIR,
@@ -218,33 +215,23 @@ Messages follow `WorkerSpawnRunner`, inside native's
 
 ## Multiplex workers
 
-**Declared divergence.** A multiplex key's requests carry non-zero request
-ids like genuine's, but each process has at most one request in flight, and
-there are up to `--worker_max_multiplex_instances` processes per key.
-Genuine runs one process per key and up to that many concurrent requests in
-it.
+For a worker with `supports-multiplex-workers=1` and
+`supports-multiplex-sandboxing=1`, the default local strategy starts one
+process per worker key. Each concurrent request has its own working
+directory under the process root. The protobuf and JSON protocols name
+this directory in `WorkRequest.sandbox_dir`. The process root holds a
+separate startup file layout. The worker must resolve request paths
+relative to the request directory.
 
-bazel-rs stages one spawn's inputs per working directory, so concurrent
-requests would need a shared execution root. That requires
-`WorkRequest.sandbox_dir` multiplex sandboxing, which is not modelled.
+A single reader routes responses by request ID. Writers hold a lock only
+while they write a message. An invalid ID or a closed stream fails the
+outstanding requests. The slot limit is `--worker_max_multiplex_instances`.
 
-Consequence: a worker whose output depends on state it keeps between
-requests sees fewer earlier requests in each bazel-rs process. rules_kotlin's
-KSP2 worker caches one processor class loader per *sorted* processor
-classpath but builds it in the first request's order, so of two targets
-with the same processors in different orders (`coffee_lib` and
-`ksp_mixed_resources_multiple_plugins`, KotlinPoet 1.13.2 and 1.17.0 on the
-classpath) the second one built in a process gets the first one's KotlinPoet.
-Genuine's single process makes the result depend on which request arrives
-first: two identical genuine builds of both targets gave both targets the
-1.17 style once and the 1.13 style once. bazel-rs, running the two
-concurrent requests in two processes, gives each target its own order's
-output (with `--worker_max_multiplex_instances=KotlinKsp2=1` it behaves like
-genuine, order-dependent too). docs/OSS_CORPUS.md C8.
-
-`--experimental_worker_multiplex_sandboxing` with
-`supports-multiplex-sandboxing` marks the key sandboxed. Otherwise
-multiplex keys are not sandboxed, as in genuine.
+Path-mapped actions, workers that require OS sandboxing and workers without
+request-directory support continue to use one process per slot. Set
+`BAZEL_RS_MULTIPLEX=0` to select this mode for all workers. State shared by
+a worker, such as the class loader in Kotlin KSP2, can affect outputs if a
+worker depends on request order.
 
 ## Not modelled
 

@@ -570,3 +570,59 @@ fn worker_spawns_reach_the_build_events_the_profile_and_the_execution_log() {
         "{profile:#}"
     );
 }
+
+/// Two simultaneous requests must use one process but distinct input roots.
+/// Returning the replies in reverse order exercises request-id routing.
+#[test]
+fn shared_worker_isolates_inputs_and_handles_reversed_replies() {
+    let ws = Workspace::new();
+    let trace = ws.trace("mux");
+    fs::write(
+        ws.path().join("pkg/worker.py"),
+        r#"#!/usr/bin/env python3
+import json,os,sys,signal,pathlib
+signal.alarm(25)
+with open(os.path.join(os.environ["TRACE"], "started"), "a") as f:
+    print(os.getpid(), file=f)
+for i in range(2):
+    pair=[json.loads(sys.stdin.readline()) for _ in range(2)]
+    assert pair[0]["sandboxDir"] != pair[1]["sandboxDir"]
+    for req in reversed(pair):
+        cwd=pathlib.Path(req["sandboxDir"])
+        args=req["arguments"]
+        src=cwd/args[args.index("--in")+1]
+        assert list(src.parent.glob("*.txt"))==[src]
+        assert not (cwd/"stale").exists()
+        (cwd/"stale").write_text("remove this")
+        (cwd/args[args.index("--out")+1]).write_text(src.read_text())
+        print(json.dumps({"requestId":req["requestId"],"exitCode":0}),flush=True)
+signal.alarm(0)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("pkg/BUILD.bazel"),
+        r#"load(":defs.bzl","work")
+exports_files(["worker.py"])
+[work(name="pair_"+n,src=n+".txt",requirements={
+    "supports-workers":"1", "supports-multiplex-workers":"1",
+    "supports-multiplex-sandboxing":"1","requires-worker-protocol":"json",
+}) for n in ["a","b","c","d"]]
+"#,
+    )
+    .unwrap();
+    fs::write(ws.path().join("pkg/d.txt"), "d").unwrap();
+    let result = ws.build("cache", &trace, &["--jobs=2".into(), "//pkg:all".into()]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(trace.join("started"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}

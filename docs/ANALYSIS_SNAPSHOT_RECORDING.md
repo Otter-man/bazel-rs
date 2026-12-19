@@ -204,7 +204,10 @@ Hops into store trees, into the main repository (always materialized) and to
 plain host paths (outside the store and every live root; every hop is
 recorded) resolve the same in any order and no longer taint. A hop into
 another live root — a `local_path_override` module or a local registry
-source — still taints (`cross-repository-symlink`); the former `host-symlink`
+source — still taints (`cross-repository-symlink`) except for a nested root
+inside the main workspace and outside blocked paths. The workspace
+already anchors these paths before the nested override appears.
+For other links, the former `host-symlink`
 taint is gone (a host target inside a known live root anchors to that root).
 
 Not recorded by design: the registry's content-addressed file cache (checked

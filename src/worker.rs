@@ -25,10 +25,10 @@
 //! bazel-rs has no shared execution root; `--worker_sandboxing` additionally
 //! starts the worker under the Landlock sandbox (crate::sandbox).
 //!
-//! Multiplex workers are modelled as processes with one request in flight
-//! each: a multiplex key's requests carry non-zero request ids like
-//! genuine's, but each process handles one WorkRequest at a time (bazel-rs
-//! stages one spawn's inputs per working directory).
+//! Workers that opt into multiplex sandbox directories share a process.
+//! Other workers keep one process per lease.
+
+mod multiplex;
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
@@ -224,6 +224,7 @@ pub struct WorkerKey {
     pub mnemonic: String,
     pub sandboxed: bool,
     pub multiplex: bool,
+    pub shared_requests: bool,
     pub protocol: Protocol,
 }
 
@@ -388,6 +389,12 @@ pub fn parse(
             mnemonic: key_mnemonic,
             sandboxed,
             multiplex,
+            shared_requests: multiplex
+                && !sandboxed
+                && !path_mapped
+                && requirement(execution_info, "supports-multiplex-sandboxing")
+                && std::env::var_os("BAZEL_RS_MULTIPLEX").as_deref()
+                    != Some(std::ffi::OsStr::new("0")),
             protocol,
         },
         flag_files,
@@ -481,6 +488,30 @@ fn put_int32(out: &mut Vec<u8>, field: u32, value: i32) {
 }
 
 impl WorkRequest {
+    fn for_directory(&self, protocol: Protocol, dir: &str) -> Vec<u8> {
+        match protocol {
+            Protocol::Proto => {
+                let mut body = self.encode_proto();
+                put_bytes(&mut body, 6, dir.as_bytes());
+                let mut message = Vec::with_capacity(body.len() + 10);
+                put_varint(&mut message, body.len() as u64);
+                message.extend(body);
+                message
+            }
+            Protocol::Json => {
+                let mut message = self.encode_json();
+                message.truncate(message.len() - 2);
+                if message.len() > 1 {
+                    message.push(b',');
+                }
+                message.extend_from_slice(b"\"sandboxDir\":");
+                message.extend_from_slice(json_string(dir).as_bytes());
+                message.extend_from_slice(b"}\n");
+                message
+            }
+        }
+    }
+
     /// The protobuf encoding (without the length prefix).
     pub fn encode_proto(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -664,7 +695,7 @@ impl WorkResponse {
 
 /// Why a request produced no usable response: each is an action failure
 /// with genuine's message (WorkerSpawnRunner), the worker invalidated.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum WorkerFailure {
     /// The worker could not be started or prepared.
     Start(String),
@@ -688,6 +719,8 @@ struct Process {
 /// One worker (Worker): a process started lazily on the first request, its
 /// working directory and log file.
 struct Worker {
+    shared: Option<Arc<multiplex::Group>>,
+    inputs: Option<crate::action::WorkerInputs>,
     id: u32,
     key: Arc<WorkerKey>,
     /// The worker's working directory (the spawn's execution root).
@@ -1055,6 +1088,7 @@ impl WorkerFailure {
 /// The per-key pool state (WorkerKeyPool).
 #[derive(Default)]
 struct KeyPool {
+    shared: Option<Arc<multiplex::Group>>,
     idle: Vec<Worker>,
     /// Borrowed workers.
     active: usize,
@@ -1097,6 +1131,14 @@ pub struct Lease {
 }
 
 impl Lease {
+    pub(crate) fn take_inputs(&mut self) -> Option<crate::action::WorkerInputs> {
+        self.worker.as_mut().expect("leased").inputs.take()
+    }
+
+    pub(crate) fn remember_inputs(&mut self, inputs: crate::action::WorkerInputs) {
+        self.worker.as_mut().expect("leased").inputs = Some(inputs);
+    }
+
     /// The worker's working directory: the spawn's execution root.
     pub fn execroot(&self) -> &Path {
         &self.worker.as_ref().expect("leased").execroot
@@ -1124,6 +1166,18 @@ impl Lease {
     ) -> Result<WorkResponse, String> {
         let mut arguments = Vec::new();
         for flag_file in flag_files {
+            // Some multiplex workers open --flagfile from the process cwd
+            // before applying sandbox_dir to input and output paths.
+            if self.key.shared_requests
+                && let Some(path) = flag_file.strip_prefix("--flagfile=")
+                && inputs.iter().any(|(name, _)| name == path)
+            {
+                arguments.push(format!(
+                    "--flagfile={}",
+                    self.execroot().join(path).display()
+                ));
+                continue;
+            }
             expand_argument(flag_file, read, &mut arguments)
                 .map_err(|e| format!("IOException during worker execution: {e}"))?;
         }
@@ -1138,7 +1192,11 @@ impl Lease {
             verbosity: if options().verbose { VERBOSE_LEVEL } else { 0 },
         };
         let worker = self.worker.as_mut().expect("leased");
-        match worker.exchange(&request, interrupt) {
+        let result = match &worker.shared {
+            Some(group) => group.exchange(worker, &request, interrupt),
+            None => worker.exchange(&request, interrupt),
+        };
+        match result {
             Ok(response) if response.was_cancelled => {
                 worker.in_flight = true;
                 Err(format!(
@@ -1227,6 +1285,14 @@ pub fn acquire(work_parent: &Path, key: WorkerKey) -> Result<Lease, String> {
         if entry.active < max {
             entry.active += 1;
             let base = work_parent.join(format!("bazel-workers-{}", std::process::id()));
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let name = format!("{}-{id}-{}", key.type_name(), key.mnemonic);
+            let shared = key.shared_requests.then(|| {
+                entry
+                    .shared
+                    .get_or_insert_with(|| Arc::new(multiplex::Group::new(&base, &name)))
+                    .clone()
+            });
             if !state.bases.contains(&base) {
                 state.bases.push(base.clone());
             }
@@ -1237,10 +1303,13 @@ pub fn acquire(work_parent: &Path, key: WorkerKey) -> Result<Lease, String> {
                 key: key.clone(),
                 worker: None,
             };
-            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            let name = format!("{}-{id}-{}", key.type_name(), key.mnemonic);
-            let execroot = base.join(&name).join("execroot");
-            let log = base.join(format!("{name}.log"));
+            let (execroot, log) = match &shared {
+                Some(group) => (group.root.join(format!(".request-{id}")), group.log.clone()),
+                None => (
+                    base.join(&name).join("execroot"),
+                    base.join(format!("{name}.log")),
+                ),
+            };
             if let Err(error) = fs::create_dir_all(&execroot) {
                 return Err(format!(
                     "cannot create worker directory '{}': {error}",
@@ -1248,6 +1317,8 @@ pub fn acquire(work_parent: &Path, key: WorkerKey) -> Result<Lease, String> {
                 ));
             }
             lease.worker = Some(Worker {
+                shared,
+                inputs: None,
                 id,
                 key,
                 execroot,

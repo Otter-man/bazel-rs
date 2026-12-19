@@ -1183,7 +1183,7 @@ captured values — the same function, called by the same expansion code
 (crate::command_line) with the tree's files of this execution. Recording the
 *results* instead would need the trees' contents at analysis time, which do
 not exist yet (a directory expander lists them at execution); it is not an
-option. A function that cannot be described (a captured depset, target,
+option. A function that cannot be described (a captured string depset, target,
 `ctx`, native provider such as `DefaultInfo`, or a container holding one; a
 built-in such as `str`; type annotations) keeps the plan unsaved exactly as
 before, and EXPLAIN names the first one and why (`map_each of action '...'
@@ -1218,9 +1218,12 @@ form`). These are now portable:
   target's (a new provider on each read) and one without an executable
   (they would all share one description). Its runfiles and files to run
   are not kept: only analysis-time APIs read them (`ctx.actions.run(tools
-  = ...)`), which a `map_each` at execution cannot reach. Depsets, targets,
-  native providers such as `DefaultInfo` and runfiles stay unportable: a
-  depset is compared by identity and its contents can be large.
+  = ...)`), which a `map_each` at execution cannot reach. File depsets keep a bounded table
+  of nodes in postorder. Each node records direct files, iteration order,
+  type and indices of its children. A save assigns an ID to each captured
+  root. Shared values preserve aliases and keep distinct roots separate
+  even when their contents match. Other depset types, targets, native
+  providers such as `DefaultInfo` and runfiles stay unportable.
   Across an incremental splice (`snapshot::incremental::splice`) the saved
   and the re-analyzed actions' descriptions come from two saves, so the
   refusal above does not see both; this is not checked, by the following
@@ -1321,15 +1324,15 @@ twin): a top-level function, closures and lambdas capturing strings, ints,
 lists, tuples, dicts, a `File` and another closure, a parameter default, in
 a spawn's arguments and an `actions.write`: saved, hit, a source edit that
 changes the tree's files is a hit whose expansion maps the new files, an
-edit of a module the functions read misses; a captured depset keeps the plan
+edit of a module the functions read misses; a captured string depset keeps the plan
 unsaved; `map_each_closures_capturing_structs_save_and_hit` (and its
 verify twin): closures of two targets capturing one provider instance (a
 dict of one struct twice, a set, Labels, a list of Files, nested structs)
 and a struct around it save, hit, map new tree files on a hit, miss on an
 edit of the module computing the captured struct and of the provider
-rule's attribute; a struct holding a depset stays unsaved, and so do a
+rule's attribute; a struct holding file depsets preserves identity on a hit. A
 captured list reused ~100 levels below each previous use and a function
-captured twice (refused cleanly, the build succeeds; P8 review F1, F2). The mutation
+captured twice prevent a save (the build succeeds; P8 review F1, F2). The mutation
 fuzz builds the same rule (`//mapped:m`, command 11)
 under four more mutations (the tree's files, a global of the functions, the
 functions moved in their file, a captured value). Unit tests

@@ -173,8 +173,69 @@ pub(crate) enum PortableValue {
         runfiles_manifest: Option<PortableFile>,
         repo_mapping_manifest: Option<PortableFile>,
     },
+    FileSet(u64, Vec<FileNode>),
     /// A function-free container, shared ([`SharedValue`]).
     Shared(#[serde(with = "crate::snapshot::codec::shared_value")] SharedValue),
+}
+
+use crate::starlark_types::{Depset, DepsetNode, Item, ItemType, Order};
+
+/// Postorder indices preserve shared children and topological iteration.
+/// Only the root is exposed as a Starlark value, with its own identity.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) struct FileNode {
+    order: Order,
+    typed: bool,
+    files: Vec<PortableFile>,
+    children: Vec<usize>,
+}
+
+fn file_graph(root: &Arc<DepsetNode>) -> Result<(Vec<FileNode>, u64), String> {
+    let mut nodes = Vec::new();
+    let mut indices = HashMap::new();
+    let mut stack = vec![(root, false)];
+    let mut size = 0u64;
+    while let Some((node, visited)) = stack.pop() {
+        let key = Arc::as_ptr(node);
+        if indices.contains_key(&key) {
+            continue;
+        }
+        if !visited {
+            size += 1 + node.direct.len() as u64 + node.children.len() as u64;
+            if size > MAX_EXPANDED {
+                return Err("captured depset exceeds the value limit".into());
+            }
+            stack.push((node, true));
+            stack.extend(node.children.iter().rev().map(|child| (child, false)));
+            continue;
+        }
+        if !matches!(node.element_type, None | Some(ItemType::File)) {
+            return Err(format!(
+                "unsupported captured depset type {:?}",
+                node.element_type
+            ));
+        }
+        let files = node
+            .direct
+            .iter()
+            .map(|item| match item {
+                Item::File(file) => Ok(PortableFile(file.clone())),
+                _ => Err("expected a file depset"),
+            })
+            .collect::<Result<_, _>>()?;
+        indices.insert(key, nodes.len());
+        nodes.push(FileNode {
+            order: node.order,
+            typed: node.element_type.is_some(),
+            files,
+            children: node
+                .children
+                .iter()
+                .map(|c| indices[&Arc::as_ptr(c)])
+                .collect(),
+        });
+    }
+    Ok((nodes, size))
 }
 
 /// A File inside another portable value.
@@ -297,6 +358,8 @@ struct Modules<'a> {
     /// The provider allocated for each description (one per description,
     /// so the providers equal by identity resolve to one provider).
     files_to_run: HashMap<PortableValue, OwnedFrozenValue>,
+    // Keep nodes alive while using their addresses as keys.
+    set_ids: HashMap<*const DepsetNode, (u64, Depset)>,
 }
 
 impl<'a> Modules<'a> {
@@ -308,6 +371,7 @@ impl<'a> Modules<'a> {
             identities: HashMap::new(),
             stand_ins: HashMap::new(),
             files_to_run: HashMap::new(),
+            set_ids: HashMap::new(),
         }
     }
 
@@ -560,7 +624,17 @@ fn describe_value(
         height = height.max(below + 1);
         Ok(value)
     };
-    let container = if let Some(list) = ListRef::from_value(value) {
+    let container = if let Some(set) = Depset::from_value(value) {
+        let (nodes, count) = file_graph(&set.node)?;
+        size = count;
+        let next = modules.set_ids.len() as u64;
+        let id = modules
+            .set_ids
+            .entry(Arc::as_ptr(&set.node))
+            .or_insert_with(|| (next, set.clone()))
+            .0;
+        PortableValue::FileSet(id, nodes)
+    } else if let Some(list) = ListRef::from_value(value) {
         let items = list
             .iter()
             .map(|value| item(value, modules, interner, &mut size))
@@ -719,6 +793,29 @@ fn alloc_value<'v>(
     modules: &mut Modules<'_>,
 ) -> Result<Value<'v>, String> {
     Ok(match value {
+        PortableValue::FileSet(id, graph) => {
+            // alloc_shared preserves aliases within a closure. IDs are local
+            // to one save and can overlap after an incremental splice.
+            let mut nodes: Vec<Arc<DepsetNode>> = Vec::new();
+            for n in graph {
+                let children = n
+                    .children
+                    .iter()
+                    .map(|i| nodes.get(*i).cloned().ok_or("invalid depset child"))
+                    .collect::<Result<_, _>>()?;
+                let files = n.files.iter().map(|f| Item::File(f.0.clone())).collect();
+                let set =
+                    Depset::compose(files, children, n.order, n.typed.then_some(ItemType::File))
+                        .map_err(|e| e.to_string())?;
+                nodes.push(set.node);
+            }
+            let node = nodes.pop().ok_or("empty depset graph")?;
+            let set = Depset { node };
+            modules
+                .set_ids
+                .insert(Arc::as_ptr(&set.node), (*id, set.clone()));
+            heap.alloc(set)
+        }
         PortableValue::None => Value::new_none(),
         PortableValue::Bool(boolean) => Value::new_bool(*boolean),
         PortableValue::Int(int) => heap.alloc(*int),

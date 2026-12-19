@@ -1101,6 +1101,8 @@ struct OutputTree<'a> {
 /// ([`read_source_directory`]), like Bazel's per-build artifact value.
 #[derive(Clone, PartialEq, Eq)]
 struct SourceDirectory {
+    #[cfg(target_os = "macos")]
+    watch: directory_watch::Watch,
     /// Regular files by path relative to the directory; a file a symlink
     /// led to is read at its canonical path (the target's content and
     /// executable bits).
@@ -3510,6 +3512,11 @@ fn remember_outputs(root: &Path, values: Vec<(PathBuf, PublishedValue)>) {
 /// This process is about to remove the action entry `entry` (to publish it
 /// again): forget its outputs, and the symlinks that resolve into it.
 fn forget_outputs(entry: &Path) {
+    sibling_files()
+        .of(entry)
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(entry);
     let memo = output_memo();
     if memo.count.load(Ordering::Relaxed) == 0 {
         return;
@@ -3542,6 +3549,29 @@ fn forget_outputs(entry: &Path) {
                 });
         }
     }
+}
+
+// A regular-file producer has a complete output list in its validated
+// manifest. Consumers need not walk the producer's directory again.
+type Siblings = Shards<FxHashMap<PathBuf, Arc<[PathBuf]>>>;
+
+fn sibling_files() -> &'static Siblings {
+    static FILES: OnceLock<Siblings> = OnceLock::new();
+    FILES.get_or_init(Shards::new)
+}
+
+fn remember_siblings(entry: &Path, outputs: &[PathBuf]) {
+    if outputs.is_empty() || outputs.len() > 256 {
+        return;
+    }
+    let mut files = sibling_files()
+        .of(entry)
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if files.len() >= 1024 {
+        files.clear();
+    }
+    files.insert(entry.into(), Arc::from(outputs));
 }
 
 /// Test hook: remember the published file `path` (below `<root>/actions/`)
@@ -3922,6 +3952,8 @@ fn read_source_directory(root: &Path, cache: Option<&Path>) -> Result<SourceDire
             .and_then(|metadata| read_regular_from(path, metadata, *owned, false)),
     });
     let mut directory = SourceDirectory {
+        #[cfg(target_os = "macos")]
+        watch: Default::default(),
         files: BTreeMap::new(),
         directories,
         dangling,
@@ -6922,7 +6954,33 @@ fn stage_producer_siblings(
         Ok(())
     }
     for entry in entries {
-        walk(&entry.join("outputs"), execroot)?;
+        let from = entry.join("outputs");
+        let known = sibling_files()
+            .of(&entry)
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&entry)
+            .cloned();
+        if let Some(names) = known {
+            for name in names.iter() {
+                if inputs.contains_key(name) {
+                    continue;
+                }
+                let dest = execroot.join(name);
+                if fs::symlink_metadata(&dest).is_ok() {
+                    continue;
+                }
+                let src = from.join(name);
+                if let Some(parent) = dest.parent() {
+                    ensure_directory(parent)?;
+                }
+                if fs::hard_link(&src, &dest).is_err() {
+                    fs::copy(src, &dest).map_err(|e| io_error("cannot stage output", &dest, e))?;
+                }
+            }
+        } else {
+            walk(&from, execroot)?;
+        }
     }
     Ok(())
 }
@@ -7050,6 +7108,10 @@ fn check_linked_source_directories(
         let Staged::SourceDirectory(directory) = input else {
             continue;
         };
+        #[cfg(target_os = "macos")]
+        if directory_watch::unchanged(directory, cache) {
+            continue;
+        }
         let unchanged = read_source_directory(&directory.root, cache).is_ok_and(|now| {
             now.files == directory.files
                 && now.directories == directory.directories
@@ -7635,6 +7697,13 @@ fn cache_valid(
         if published_output(Some(root), &path) {
             remember_tree(path, Arc::new(tree));
         }
+    }
+    if values.len() == outputs.len()
+        && values
+            .iter()
+            .all(|(_, v)| matches!(v, PublishedValue::File(_, Some(_))))
+    {
+        remember_siblings(directory, outputs);
     }
     remember_outputs(root, values);
     for (path, exec, file) in remote_values {
@@ -10182,9 +10251,6 @@ fn execute_with_remote_inner(
             })?;
             let lease = crate::worker::acquire(work_parent, config.key)
                 .map_err(|error| format!("action '{}' failed: {error}", action.id))?;
-            // The previous request's inputs and outputs go; the worker
-            // process keeps its working directory (its cwd).
-            clear_directory(lease.execroot())?;
             worker = Some((lease, config.flag_files));
         }
         spawn_strategy = Some((strategy, execution_info.clone()));
@@ -10236,15 +10302,38 @@ fn execute_with_remote_inner(
                 crate::sandbox::Strategy::ProcessWrapper | crate::sandbox::Strategy::Standalone,
                 _,
             )) => true,
-            // The Landlock sandbox sets nothing up in the work directory;
+            // Darwin and Landlock leave no mounts in the work directory;
             // the namespace sandbox mounts below it.
             Some((crate::sandbox::Strategy::Sandboxed, _)) => {
-                crate::sandbox::backend() == crate::sandbox::Backend::Landlock
+                matches!(
+                    crate::sandbox::backend(),
+                    crate::sandbox::Backend::Landlock | crate::sandbox::Backend::Darwin
+                )
             }
             _ => false,
         }
         && reuse::enabled(cache_root);
     let mut kept = None;
+    let reuse_worker = !crate::sandbox::debug() && worker.is_some() && reuse::enabled(cache_root);
+    if let Some((lease, _)) = &mut worker {
+        if reuse_worker && let Some(previous) = lease.take_inputs() {
+            let mut start = std::time::Instant::now();
+            kept = reuse::reconcile(
+                previous.0,
+                lease.execroot(),
+                cas,
+                root,
+                inputs,
+                false,
+                &live_excluded,
+            )
+            .ok();
+            staging_part(PART_RECONCILE, &mut start);
+        }
+        if kept.is_none() {
+            clear_directory(lease.execroot())?;
+        }
+    }
     if reusable && let Some(stash) = reuse::take(cache_root, &action.extra.mnemonic, &action.id) {
         let mut clock = std::time::Instant::now();
         let stashed = stash.work.clone();
@@ -11043,6 +11132,9 @@ fn execute_with_remote_inner(
     }
     // What a consumer would read from the published entry: the same files,
     // digests and (normalized) modes at their published paths.
+    if published_files.len() == outputs.len() {
+        remember_siblings(&cached, outputs);
+    }
     for (name, input) in &published_files {
         remember_published(cas, &cached, &cached.join("outputs").join(name), input);
     }
@@ -11119,6 +11211,9 @@ fn execute_with_remote_inner(
             ))),
         }
     }
+    if reuse_worker && let Some((lease, _)) = &mut worker {
+        lease.remember_inputs(WorkerInputs(reuse::worker_inputs(&staged)));
+    }
     // --sandbox_debug retains the sandbox build root after the build too
     // (SandboxOptions.sandbox_debug: "the sandbox root contents are left
     // untouched after a build").
@@ -11145,8 +11240,11 @@ fn execute_with_remote_inner(
     Ok(done)
 }
 
+#[cfg(target_os = "macos")]
+mod directory_watch;
 mod java;
 mod reuse;
+pub(crate) struct WorkerInputs(reuse::Stash);
 mod sibling_names;
 mod tree_stamps;
 
@@ -11349,8 +11447,6 @@ mod tests {
     /// exactly its own inputs — not the previous action's inputs, outputs,
     /// parameter files or what its process left (a file, a directory, an
     /// input's link replaced by another file) — with the same inodes.
-    /// (Execution-root reuse needs the umask from /proc: Linux only.)
-    #[cfg(target_os = "linux")]
     #[test]
     fn reused_execution_roots_hold_exactly_each_actions_inputs() {
         let fixture = Fixture::new();
@@ -11364,7 +11460,7 @@ mod tests {
         let (a, b) = (source("a", "alpha\n"), source("b", "beta\n"));
         let action = |id: &str, inputs: Vec<(SharedPath, &str)>, command: &str| Action {
             id: id.into(),
-            command: command.into(),
+            command: stat_command(command),
             inputs: inputs
                 .into_iter()
                 .map(|(path, name)| (path, PathBuf::from(name).into()))

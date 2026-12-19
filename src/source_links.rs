@@ -332,6 +332,19 @@ impl LinkPolicy {
         })
     }
 
+    /// A nested root has a stable fallback anchor when the main workspace
+    /// permits the same physical path in every materialization order.
+    pub(crate) fn workspace_path(&self, path: &Path) -> bool {
+        self.others
+            .iter()
+            .any(|(name, root)| name.is_empty() && path.starts_with(root))
+            && !self.blocked.iter().any(|prefix| path.starts_with(prefix))
+            && !self
+                .store
+                .as_ref()
+                .is_some_and(|store| store.in_slots(path))
+    }
+
     /// Which taint of the analysis snapshot, if any, a symlink hop from the
     /// repository rooted at `origin` into `anchor` needs (PLAN-L2 update 1
     /// §(c)): none within the repository, into a store tree (published,
@@ -347,7 +360,8 @@ impl LinkPolicy {
         anchor: &Path,
         host: bool,
     ) -> Option<observed_fs::Taint> {
-        if anchor == origin || host {
+        if anchor == origin || host || (self.others.contains(anchor) && self.workspace_path(anchor))
+        {
             return None;
         }
         if self
@@ -1256,6 +1270,26 @@ mod tests {
         // Hop taints: store trees, the main repository and host paths none;
         // another live root one.
         let policy = policy(true);
+        let mut nested = policy.clone();
+        nested.others = Arc::new(
+            vec![
+                (String::new(), base.clone()),
+                ("local".into(), base.join("local_override")),
+                ("other".into(), base.join("cache/repo")),
+            ]
+            .into(),
+        );
+        assert_eq!(
+            nested.hop_taint(&gen_root, &base.join("local_override"), false),
+            None
+        );
+        assert_eq!(
+            nested.hop_taint(&gen_root, &base.join("cache/repo"), false),
+            Some(observed_fs::Taint::CrossRepositorySymlink)
+        );
+        assert!(policy.workspace_path(&base.join("local_override/manifest")));
+        assert!(!policy.workspace_path(&base.join("cache/manifest")));
+        assert!(!policy.workspace_path(Path::new("/external/manifest")));
         assert_eq!(policy.hop_taint(&gen_root, &tree, false), None);
         assert_eq!(policy.hop_taint(&gen_root, &base, false), None);
         assert_eq!(

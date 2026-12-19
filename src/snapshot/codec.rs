@@ -103,7 +103,8 @@ pub const MAGIC: &[u8; 8] = b"BZRSPLN1";
 // 14 (P8): portable `map_each` captures hold sets, structs, provider
 // instances and Labels, function-free containers shared per section
 // (shared_value).
-pub const FORMAT: u32 = 14;
+// 15: portable file depsets in map_each captures.
+pub const FORMAT: u32 = 15;
 /// Actions per NODES section (fixed: the encoding must not depend on the
 /// machine).
 pub const CHUNK: usize = 1024;
